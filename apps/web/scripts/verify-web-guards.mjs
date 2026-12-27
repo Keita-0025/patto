@@ -13,6 +13,7 @@ import {
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { parseSync } from "vite";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const webRoot = path.resolve(__dirname, "..");
@@ -37,16 +38,17 @@ const FORBIDDEN_SUPPRESSIONS = [
 	{ name: "biome-ignore", regex: /biome-ignore/ },
 	{ name: "@ts-ignore", regex: /@ts-ignore/ },
 	{ name: "@ts-expect-error", regex: /@ts-expect-error/ },
-	{
-		name: "test skip/only/todo",
-		regex: /\b(?:it|test|describe)\.(?:skip|only|todo)\s*\(/,
-	},
 ];
 
-const GLOBAL_RTC_ACCESS =
-	/\b(?:window|globalThis|self)\s*(?:\.\s*(?:webkit|moz)?RTCPeerConnection\b|\[\s*["'`](?:webkit|moz)?RTCPeerConnection["'`]\s*\])/;
-const GLOBAL_WS_ACCESS =
-	/\b(?:window|globalThis|self)\s*(?:\.\s*WebSocket\b|\[\s*["'`]WebSocket["'`]\s*\])/;
+const GLOBAL_HOST_NAMES = new Set(["window", "globalThis", "self"]);
+const RTC_GLOBAL_NAMES = new Set([
+	"RTCPeerConnection",
+	"webkitRTCPeerConnection",
+	"mozRTCPeerConnection",
+]);
+const WS_GLOBAL_NAMES = new Set(["WebSocket"]);
+const TEST_RUNNER_NAMES = new Set(["it", "test", "describe"]);
+const FORBIDDEN_TEST_MODIFIERS = new Set(["skip", "only", "todo", "fixme"]);
 
 function fail(message) {
 	console.error(`[verify-web-guards] FAIL: ${message}`);
@@ -67,6 +69,142 @@ function collectFiles(dir, result = []) {
 		}
 	}
 	return result;
+}
+
+function estreePropertyName(node, computed) {
+	if (!node) {
+		return null;
+	}
+	if (!computed && node.type === "Identifier") {
+		return node.name;
+	}
+	if (node.type === "Literal" && typeof node.value === "string") {
+		return node.value;
+	}
+	if (
+		node.type === "TemplateLiteral" &&
+		node.expressions.length === 0 &&
+		node.quasis.length === 1
+	) {
+		return node.quasis[0].value.cooked;
+	}
+	return null;
+}
+
+function unwrapChain(expr) {
+	let curr = expr;
+	const props = [];
+	while (curr) {
+		if (curr.type === "ChainExpression") {
+			curr = curr.expression;
+			continue;
+		}
+		if (curr.type === "MemberExpression") {
+			const prop = estreePropertyName(curr.property, curr.computed);
+			if (prop) {
+				props.push(prop);
+			}
+			curr = curr.object;
+			continue;
+		}
+		break;
+	}
+	const root = curr?.type === "Identifier" ? curr.name : null;
+	return { root, props };
+}
+
+function walkEstree(node, visitor) {
+	if (!node || typeof node !== "object") {
+		return;
+	}
+	if (Array.isArray(node)) {
+		for (const item of node) {
+			walkEstree(item, visitor);
+		}
+		return;
+	}
+	if (typeof node.type === "string") {
+		visitor(node);
+	}
+	for (const key of Object.keys(node)) {
+		if (key === "start" || key === "end" || key === "loc") {
+			continue;
+		}
+		walkEstree(node[key], visitor);
+	}
+}
+
+function inspectSourceAst(relPath, content) {
+	const violations = [];
+	const parsed = parseSync(relPath, content);
+	if (parsed.errors && parsed.errors.length > 0) {
+		violations.push(`parse error in ${relPath}: ${parsed.errors[0].message}`);
+		return violations;
+	}
+
+	const allowRtc = relPath === "src/lib/callClient.ts";
+	const allowWs = relPath === "src/lib/wsClient.ts";
+
+	function checkGlobalMember(propName, via) {
+		if (!propName) {
+			return;
+		}
+		if (RTC_GLOBAL_NAMES.has(propName) && !allowRtc) {
+			violations.push(
+				`forbidden ${via} RTCPeerConnection access in ${relPath}`,
+			);
+		}
+		if (WS_GLOBAL_NAMES.has(propName) && !allowWs) {
+			violations.push(`forbidden ${via} WebSocket access in ${relPath}`);
+		}
+	}
+
+	function checkDestructuredPattern(pattern, hostName) {
+		if (pattern?.type !== "ObjectPattern") {
+			return;
+		}
+		for (const prop of pattern.properties) {
+			if (prop.type === "Property") {
+				const name = estreePropertyName(prop.key, prop.computed);
+				checkGlobalMember(name, `destructured ${hostName}`);
+			}
+		}
+	}
+
+	walkEstree(parsed.program, (node) => {
+		if (
+			node.type === "MemberExpression" &&
+			node.object?.type === "Identifier" &&
+			GLOBAL_HOST_NAMES.has(node.object.name)
+		) {
+			const prop = estreePropertyName(node.property, node.computed);
+			checkGlobalMember(prop, node.object.name);
+		} else if (
+			node.type === "VariableDeclarator" &&
+			node.init?.type === "Identifier" &&
+			GLOBAL_HOST_NAMES.has(node.init.name)
+		) {
+			checkDestructuredPattern(node.id, node.init.name);
+		} else if (
+			node.type === "AssignmentExpression" &&
+			node.operator === "=" &&
+			node.right?.type === "Identifier" &&
+			GLOBAL_HOST_NAMES.has(node.right.name)
+		) {
+			checkDestructuredPattern(node.left, node.right.name);
+		} else if (node.type === "CallExpression") {
+			const { root, props } = unwrapChain(node.callee);
+			if (root && TEST_RUNNER_NAMES.has(root)) {
+				for (const p of props) {
+					if (FORBIDDEN_TEST_MODIFIERS.has(p)) {
+						violations.push(`forbidden test modifier (.${p}) in ${relPath}`);
+					}
+				}
+			}
+		}
+	});
+
+	return violations;
 }
 
 function verifyBiomeGuards() {
@@ -113,6 +251,18 @@ function verifyBiomeGuards() {
 			code: 'export function Bad() {\n\treturn <div dangerouslySetInnerHTML={{ __html: "x" }} />;\n}\n',
 			expectRule: "noDangerouslySetInnerHtml",
 		},
+		{
+			label: "bracket skipped test in Biome",
+			filePath: "src/domain/sample.test.ts",
+			code: 'import { test } from "vitest";\ntest["skip"]("case", () => {});\n',
+			expectRule: "noSkippedTests",
+		},
+		{
+			label: "chained focused test in Biome",
+			filePath: "src/domain/sample.test.ts",
+			code: 'import { test } from "vitest";\ntest.only.each([1])("case %i", () => {});\n',
+			expectRule: "noFocusedTests",
+		},
 	];
 
 	const tmpRoot = mkdtempSync(path.join(os.tmpdir(), "patto-web-guard-"));
@@ -120,6 +270,10 @@ function verifyBiomeGuards() {
 		copyFileSync(
 			path.join(webRoot, "biome.json"),
 			path.join(tmpRoot, "biome.json"),
+		);
+		copyFileSync(
+			path.join(webRoot, "package.json"),
+			path.join(tmpRoot, "package.json"),
 		);
 
 		for (const tc of cases) {
@@ -167,21 +321,37 @@ function verifySourceGuards() {
 			fail(`self-test failed: regex falsely matched ${safe}`);
 		}
 	}
-	for (const sample of [
-		"new window.RTCPeerConnection()",
-		"new globalThis.webkitRTCPeerConnection()",
-		'new self["mozRTCPeerConnection"]()',
-	]) {
-		if (!GLOBAL_RTC_ACCESS.test(sample)) {
-			fail(`self-test failed: GLOBAL_RTC_ACCESS did not match ${sample}`);
-		}
-	}
-	for (const sample of [
-		'new window.WebSocket("wss://example.com")',
-		'new globalThis["WebSocket"]("wss://example.com")',
-	]) {
-		if (!GLOBAL_WS_ACCESS.test(sample)) {
-			fail(`self-test failed: GLOBAL_WS_ACCESS did not match ${sample}`);
+
+	const astSelfTests = [
+		{
+			label: "window.RTCPeerConnection",
+			code: "export const pc = new window.RTCPeerConnection();\n",
+		},
+		{
+			label: "globalThis bracket WebSocket",
+			code: 'export const ws = new globalThis["WebSocket"]("wss://example.com");\n',
+		},
+		{
+			label: "destructured window RTCPeerConnection",
+			code: "const { RTCPeerConnection: Peer } = window;\nexport const pc = new Peer();\n",
+		},
+		{
+			label: "destructured globalThis WebSocket",
+			code: 'const { WebSocket: Socket } = globalThis;\nexport const ws = new Socket("wss://example.com");\n',
+		},
+		{
+			label: "bracket test skip",
+			code: 'test["skip"]("case", () => {});\n',
+		},
+		{
+			label: "chained test skip.each",
+			code: 'test.skip.each([1])("case %i", () => {});\n',
+		},
+	];
+	for (const tc of astSelfTests) {
+		const found = inspectSourceAst("src/App.tsx", tc.code);
+		if (found.length === 0) {
+			fail(`AST self-test did NOT reject: ${tc.label}`);
 		}
 	}
 
@@ -217,11 +387,11 @@ function verifySourceGuards() {
 					fail(`forbidden check weakening (${sup.name}) in ${rel}`);
 				}
 			}
-			if (rel !== "src/lib/callClient.ts" && GLOBAL_RTC_ACCESS.test(content)) {
-				fail(`forbidden window/globalThis RTCPeerConnection access in ${rel}`);
-			}
-			if (rel !== "src/lib/wsClient.ts" && GLOBAL_WS_ACCESS.test(content)) {
-				fail(`forbidden window/globalThis WebSocket access in ${rel}`);
+			if (rel.endsWith(".ts") || rel.endsWith(".tsx")) {
+				const astViolations = inspectSourceAst(rel, content);
+				if (astViolations.length > 0) {
+					fail(astViolations.join("; "));
+				}
 			}
 		}
 	}
@@ -229,7 +399,7 @@ function verifySourceGuards() {
 		fail("source guard scan checked 0 files");
 	}
 	console.log(
-		`[verify-web-guards] OK: Source secret/bypass/suppression scan clean (${checked} files)`,
+		`[verify-web-guards] OK: Source AST/secret/suppression scan clean (${checked} files, ${astSelfTests.length}/${astSelfTests.length} AST self-tests rejected)`,
 	);
 }
 
@@ -260,11 +430,11 @@ function parseHeadersForWildcard(raw) {
 	return headers;
 }
 
-function verifyCspHeaders(headersRaw) {
+function validateCspHeaders(headersRaw) {
 	const headers = parseHeadersForWildcard(headersRaw);
 	const csp = headers.get("content-security-policy");
 	if (!csp) {
-		fail("dist/_headers missing Content-Security-Policy under /*");
+		return "dist/_headers missing Content-Security-Policy under /*";
 	}
 
 	const directives = new Map();
@@ -277,7 +447,7 @@ function verifyCspHeaders(headersRaw) {
 		const name = tokens[0]?.toLowerCase() ?? "";
 		const values = tokens.slice(1);
 		if (directives.has(name)) {
-			fail(`dist/_headers contains duplicate CSP directive: ${name}`);
+			return `dist/_headers contains duplicate CSP directive: ${name}`;
 		}
 		directives.set(name, values);
 	}
@@ -293,6 +463,17 @@ function verifyCspHeaders(headersRaw) {
 		"frame-ancestors": ["'none'"],
 		"object-src": ["'none'"],
 	};
+	const allowedDirectives = new Set([
+		...Object.keys(exactDirectives),
+		"connect-src",
+	]);
+
+	for (const name of directives.keys()) {
+		if (!allowedDirectives.has(name)) {
+			return `dist/_headers contains disallowed CSP directive override: ${name}`;
+		}
+	}
+
 	for (const [name, expected] of Object.entries(exactDirectives)) {
 		const actual = directives.get(name);
 		if (
@@ -300,9 +481,7 @@ function verifyCspHeaders(headersRaw) {
 			actual.length !== expected.length ||
 			actual.some((v, idx) => v !== expected[idx])
 		) {
-			fail(
-				`dist/_headers CSP ${name} must be "${expected.join(" ")}", got "${actual?.join(" ") ?? "<missing>"}"`,
-			);
+			return `dist/_headers CSP ${name} must be "${expected.join(" ")}", got "${actual?.join(" ") ?? "<missing>"}"`;
 		}
 	}
 
@@ -317,17 +496,18 @@ function verifyCspHeaders(headersRaw) {
 	for (const [name, values] of directives.entries()) {
 		for (const token of values) {
 			if (forbiddenTokens.has(token.toLowerCase())) {
-				fail(`dist/_headers CSP ${name} contains forbidden token: ${token}`);
+				return `dist/_headers CSP ${name} contains forbidden token: ${token}`;
 			}
 		}
 	}
 
 	if (headers.get("x-content-type-options") !== "nosniff") {
-		fail("dist/_headers must set X-Content-Type-Options: nosniff");
+		return "dist/_headers must set X-Content-Type-Options: nosniff";
 	}
 	if (headers.get("referrer-policy") !== "no-referrer") {
-		fail("dist/_headers must set Referrer-Policy: no-referrer");
+		return "dist/_headers must set Referrer-Policy: no-referrer";
 	}
+	return null;
 }
 
 function verifyDistArtifacts() {
@@ -358,7 +538,19 @@ function verifyDistArtifacts() {
 	if (!existsSync(headersPath)) {
 		fail("dist/_headers is missing (public/_headers must be copied to dist)");
 	}
-	verifyCspHeaders(readFileSync(headersPath, "utf8"));
+	const headersRaw = readFileSync(headersPath, "utf8");
+	const cspErr = validateCspHeaders(headersRaw);
+	if (cspErr) {
+		fail(cspErr);
+	}
+
+	const weakenedOverride = headersRaw.replace(
+		"object-src 'none'",
+		"object-src 'none'; script-src-elem https://external.example",
+	);
+	if (!validateCspHeaders(weakenedOverride)) {
+		fail("CSP self-test failed: script-src-elem override was not rejected");
+	}
 
 	console.log(
 		`[verify-web-guards] OK: dist/ secret & strict CSP scan clean (${distFiles.length} files, ${jsFiles.length} JS bundles)`,

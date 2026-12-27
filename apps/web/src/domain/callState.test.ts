@@ -62,7 +62,7 @@ describe("transitionCallState", () => {
 });
 
 describe("isRelayIceCandidate", () => {
-	it("accepts valid IPv4 and IPv6 relay candidates with zeroed raddr/rport", () => {
+	it("accepts valid IPv4/IPv6 relay candidates up to RFC 8839 limits", () => {
 		expect(
 			isRelayIceCandidate(
 				"candidate:842163049 1 udp 1677729535 203.0.113.10 54321 typ relay raddr 0.0.0.0 rport 0 generation 0",
@@ -70,25 +70,39 @@ describe("isRelayIceCandidate", () => {
 		).toBe(true);
 		expect(
 			isRelayIceCandidate(
-				"candidate:1 1 tcp 1000 2001:db8::1 443 typ relay raddr :: rport 0",
+				`candidate:${"a".repeat(32)} 256 udp 2147483647 100.63.255.255 65535 typ relay`,
 			),
 		).toBe(true);
 		expect(
-			isRelayIceCandidate("candidate:1 1 tcp 1000 198.51.100.2 443 typ relay"),
+			isRelayIceCandidate("candidate:1 1 udp 1000 100.128.0.1 443 typ relay"),
+		).toBe(true);
+		expect(
+			isRelayIceCandidate(
+				"candidate:1 1 tcp 1000 2001:db8::1 443 typ relay raddr :: rport 0",
+			),
 		).toBe(true);
 	});
 
-	it("rejects host/srflx/prflx, non-zero raddr/rport, private IPs, FQDNs, and malformed candidates", () => {
+	it("rejects non-relay, RFC 8839 overflow, CGNAT, IPv4-mapped IPv6, private IPs, FQDNs, and malformed candidates", () => {
 		const rejected = [
 			"",
 			"   ",
+			`candidate:${"a".repeat(33)} 1 udp 1000 203.0.113.10 443 typ relay`,
+			"candidate:1 257 udp 1000 203.0.113.10 443 typ relay",
+			"candidate:1 1 udp 2147483648 203.0.113.10 443 typ relay",
 			"candidate:1 1 udp 2122260223 203.0.113.10 54321 typ host generation 0",
 			"candidate:1 1 udp 1686052607 198.51.100.42 54321 typ srflx raddr 0.0.0.0 rport 0",
 			"candidate:1 1 udp 1853824767 198.51.100.99 54321 typ prflx raddr 0.0.0.0 rport 0",
 			"candidate:1 1 udp 1000 203.0.113.10 443 typ relay raddr 198.51.100.42 rport 0",
 			"candidate:1 1 udp 1000 203.0.113.10 443 typ relay raddr 0.0.0.0 rport 54321",
+			"candidate:1 1 udp 1000 100.64.0.0 443 typ relay",
+			"candidate:1 1 udp 1000 100.127.255.255 443 typ relay",
+			"candidate:1 1 udp 1000 0.1.2.3 443 typ relay",
+			"candidate:1 1 udp 1000 240.1.2.3 443 typ relay",
 			"candidate:1 1 udp 1000 192.168.1.10 443 typ relay",
 			"candidate:1 1 udp 1000 127.0.0.1 443 typ relay",
+			"candidate:1 1 udp 1000 ::ffff:c0a8:101 443 typ relay",
+			"candidate:1 1 udp 1000 ::ffff:7f00:1 443 typ relay",
 			"candidate:1 1 udp 1000 fe80::1 443 typ relay",
 			"candidate:1 1 udp 1000 fc00::1 443 typ relay",
 			"candidate:1 1 udp 1000 leak.example.com 443 typ relay",

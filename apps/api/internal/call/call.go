@@ -14,6 +14,12 @@ var (
 	ErrNonRelayCandidate      = errors.New("call: non-relay ice candidate rejected")
 )
 
+const (
+	maxFoundationLen = 32
+	maxComponentID   = 256
+	maxPriority      = 2147483647
+)
+
 type State string
 
 const (
@@ -101,7 +107,7 @@ func isPositiveDecimal(s string) bool {
 }
 
 func isValidFoundation(s string) bool {
-	if len(s) == 0 {
+	if len(s) == 0 || len(s) > maxFoundationLen {
 		return false
 	}
 	for i := 0; i < len(s); i++ {
@@ -119,7 +125,19 @@ func isPublicIP(raw string) bool {
 	if err != nil || addr.Zone() != "" || addr.Is4In6() {
 		return false
 	}
-	return addr.IsGlobalUnicast() && !addr.IsPrivate() && !addr.IsLinkLocalUnicast() && !addr.IsLoopback() && !addr.IsUnspecified() && !addr.IsMulticast()
+	if !addr.IsGlobalUnicast() || addr.IsPrivate() || addr.IsLinkLocalUnicast() || addr.IsLoopback() || addr.IsUnspecified() || addr.IsMulticast() {
+		return false
+	}
+	if addr.Is4() {
+		v4 := addr.As4()
+		if v4[0] == 0 || v4[0] >= 224 {
+			return false
+		}
+		if v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127 {
+			return false
+		}
+	}
+	return true
 }
 
 // ValidateRelayCandidate enforces RFC 8839 syntax, public IP literals, and zeroed raddr/rport
@@ -144,7 +162,8 @@ func ValidateRelayCandidate(raw string) error {
 	if !isPositiveDecimal(fields[1]) {
 		return ErrInvalidCandidateFormat
 	}
-	if _, err := strconv.ParseUint(fields[1], 10, 32); err != nil {
+	compID, err := strconv.ParseUint(fields[1], 10, 32)
+	if err != nil || compID < 1 || compID > maxComponentID {
 		return ErrInvalidCandidateFormat
 	}
 	transport := strings.ToLower(fields[2])
@@ -154,7 +173,8 @@ func ValidateRelayCandidate(raw string) error {
 	if !isPositiveDecimal(fields[3]) {
 		return ErrInvalidCandidateFormat
 	}
-	if _, err := strconv.ParseUint(fields[3], 10, 32); err != nil {
+	priority, err := strconv.ParseUint(fields[3], 10, 32)
+	if err != nil || priority < 1 || priority > maxPriority {
 		return ErrInvalidCandidateFormat
 	}
 	if !isPublicIP(fields[4]) {

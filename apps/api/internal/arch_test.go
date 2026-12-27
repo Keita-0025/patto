@@ -146,20 +146,41 @@ func inspectArchitecture(apiRoot string, modulePath string) (archReport, error) 
 		}
 
 		if len(timeAliases) > 0 || dotTimeImport {
-			ast.Inspect(file, func(n ast.Node) bool {
+			var visit func(n ast.Node)
+			visit = func(n ast.Node) {
+				if n == nil {
+					return
+				}
 				switch node := n.(type) {
 				case *ast.SelectorExpr:
-					ident, ok := node.X.(*ast.Ident)
-					if ok && timeAliases[ident.Name] && forbiddenTimeSymbols[node.Sel.Name] {
+					if ident, ok := node.X.(*ast.Ident); ok && ident.Obj == nil && timeAliases[ident.Name] && forbiddenTimeSymbols[node.Sel.Name] {
 						info.timeRefs = append(info.timeRefs, fmt.Sprintf("%s (%s.%s)", filepath.Base(path), ident.Name, node.Sel.Name))
 					}
+					visit(node.X)
+					return
+				case *ast.KeyValueExpr:
+					visit(node.Value)
+					return
+				case *ast.Field:
+					visit(node.Type)
+					return
 				case *ast.Ident:
-					if dotTimeImport && forbiddenTimeSymbols[node.Name] {
+					if dotTimeImport && node.Obj == nil && forbiddenTimeSymbols[node.Name] {
 						info.timeRefs = append(info.timeRefs, fmt.Sprintf("%s (%s)", filepath.Base(path), node.Name))
 					}
+					return
 				}
-				return true
-			})
+				ast.Inspect(n, func(child ast.Node) bool {
+					if child == n || child == nil {
+						return true
+					}
+					visit(child)
+					return false
+				})
+			}
+			for _, decl := range file.Decls {
+				visit(decl)
+			}
 		}
 
 		return nil
@@ -521,5 +542,31 @@ func TestArchitectureGuardDetectsViolations(t *testing.T) {
 				t.Fatalf("expected violation containing %q, got:\n%s", tc.wantContain, joined)
 			}
 		})
+	}
+}
+
+func TestArchitectureGuardAllowsShadowedTimeIdentifiers(t *testing.T) {
+	root := writeFixtureTree(t, map[string]string{
+		"internal/matching/matching.go": `package matching
+import "time"
+func f(d time.Duration) int {
+	time := struct{ Now int }{Now: int(d)}
+	return time.Now
+}
+`,
+		"internal/room/room.go": `package room
+import . "time"
+func g(d Duration) int {
+	Now := int(d)
+	return Now
+}
+`,
+	})
+	report, err := inspectArchitecture(root, apiModulePath)
+	if err != nil {
+		t.Fatalf("inspect fixture: %v", err)
+	}
+	if len(report.violations) > 0 {
+		t.Fatalf("expected no violations for shadowed identifiers, got:\n%s", strings.Join(report.violations, "\n"))
 	}
 }

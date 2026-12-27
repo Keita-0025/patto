@@ -7,6 +7,10 @@ export type CallEvent =
 export type TransitionResult =
 	{ ok: true; state: CallState } | { ok: false; reason: "invalid_transition" };
 
+const MAX_FOUNDATION_LEN = 32;
+const MAX_COMPONENT_ID = 256;
+const MAX_PRIORITY = 2147483647;
+
 const TRANSITIONS: Record<CallState, Partial<Record<CallEvent, CallState>>> = {
 	idle: {
 		start_offer: "offering",
@@ -69,6 +73,9 @@ function isPublicIpv4(raw: string): boolean {
 	const a = octets[0] ?? 0;
 	const b = octets[1] ?? 0;
 	if (a === 0 || a === 10 || a === 127) {
+		return false;
+	}
+	if (a === 100 && b >= 64 && b <= 127) {
 		return false;
 	}
 	if (a === 169 && b === 254) {
@@ -141,6 +148,11 @@ function isPublicIpv6(raw: string): boolean {
 	if (isLoopback) {
 		return false;
 	}
+	const isIpv4Mapped =
+		groups.slice(0, 5).every((g) => g === 0) && groups[5] === 0xffff;
+	if (isIpv4Mapped) {
+		return false;
+	}
 	const first = groups[0] ?? 0;
 	if ((first & 0xff00) === 0xff00) {
 		return false;
@@ -188,13 +200,17 @@ export function isRelayIceCandidate(raw: string): boolean {
 		return false;
 	}
 	const foundation = foundationField.slice("candidate:".length);
-	if (!/^[A-Za-z0-9+/]+$/.test(foundation)) {
+	if (
+		foundation.length === 0 ||
+		foundation.length > MAX_FOUNDATION_LEN ||
+		!/^[A-Za-z0-9+/]+$/.test(foundation)
+	) {
 		return false;
 	}
 	if (
 		!component ||
 		!/^[1-9]\d*$/.test(component) ||
-		Number(component) > 0xffffffff
+		Number(component) > MAX_COMPONENT_ID
 	) {
 		return false;
 	}
@@ -205,7 +221,7 @@ export function isRelayIceCandidate(raw: string): boolean {
 	if (
 		!priority ||
 		!/^[1-9]\d*$/.test(priority) ||
-		Number(priority) > 0xffffffff
+		Number(priority) > MAX_PRIORITY
 	) {
 		return false;
 	}

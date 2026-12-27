@@ -10,6 +10,7 @@ export interface PeerConnectionLike {
 	setOnIceCandidate(
 		handler: ((event: { candidate: RTCIceCandidate | null }) => void) | null,
 	): void;
+	setRemoteDescription(description: RTCSessionDescriptionInit): Promise<void>;
 	addIceCandidate(candidate: RTCIceCandidateInit): Promise<void>;
 	close(): void;
 }
@@ -25,6 +26,7 @@ export interface CallClientOptions {
 }
 
 export interface CallClient {
+	setRemoteDescription(description: RTCSessionDescriptionInit): Promise<void>;
 	addRemoteIceCandidate(candidate: RelayIceCandidatePayload): Promise<boolean>;
 	close(): void;
 }
@@ -80,6 +82,9 @@ function createBrowserPeerConnection(
 		setOnIceCandidate(handler) {
 			pc.onicecandidate = handler;
 		},
+		setRemoteDescription(description) {
+			return pc.setRemoteDescription(description);
+		},
 		addIceCandidate(candidate) {
 			return pc.addIceCandidate(candidate);
 		},
@@ -118,6 +123,12 @@ export function createCallClient(options: CallClientOptions): CallClient {
 	});
 
 	return {
+		async setRemoteDescription(description) {
+			if (closed) {
+				throw new Error("callClient: connection is closed");
+			}
+			await pc.setRemoteDescription(description);
+		},
 		async addRemoteIceCandidate(candidate) {
 			if (closed || !isRelayIceCandidate(candidate.candidate)) {
 				return false;

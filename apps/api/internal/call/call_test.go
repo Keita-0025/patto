@@ -2,6 +2,7 @@ package call_test
 
 import (
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/Keita-0025/patto/apps/api/internal/call"
@@ -59,6 +60,9 @@ func TestTransitionInvalidPaths(t *testing.T) {
 }
 
 func TestValidateRelayCandidate(t *testing.T) {
+	foundation32 := strings.Repeat("a", 32)
+	foundation33 := strings.Repeat("a", 33)
+
 	tests := []struct {
 		name      string
 		candidate string
@@ -70,14 +74,34 @@ func TestValidateRelayCandidate(t *testing.T) {
 			wantErr:   nil,
 		},
 		{
+			name:      "valid max RFC 8839 bounds",
+			candidate: "candidate:" + foundation32 + " 256 udp 2147483647 100.63.255.255 65535 typ relay",
+			wantErr:   nil,
+		},
+		{
+			name:      "valid address right above CGNAT range",
+			candidate: "candidate:1 1 udp 1000 100.128.0.1 443 typ relay",
+			wantErr:   nil,
+		},
+		{
 			name:      "valid ipv6 tcp relay candidate with zero raddr/rport",
 			candidate: "candidate:12345 1 tcp 1000000 2001:db8::1 443 typ relay raddr :: rport 0",
 			wantErr:   nil,
 		},
 		{
-			name:      "valid tcp relay candidate minimal",
-			candidate: "candidate:12345 1 tcp 1000000 198.51.100.2 443 typ relay",
-			wantErr:   nil,
+			name:      "reject foundation exceeding 32 chars",
+			candidate: "candidate:" + foundation33 + " 1 udp 1000 203.0.113.10 443 typ relay",
+			wantErr:   call.ErrInvalidCandidateFormat,
+		},
+		{
+			name:      "reject component id exceeding 256",
+			candidate: "candidate:1 257 udp 1000 203.0.113.10 443 typ relay",
+			wantErr:   call.ErrInvalidCandidateFormat,
+		},
+		{
+			name:      "reject priority exceeding 2147483647",
+			candidate: "candidate:1 1 udp 2147483648 203.0.113.10 443 typ relay",
+			wantErr:   call.ErrInvalidCandidateFormat,
 		},
 		{
 			name:      "reject host candidate",
@@ -105,6 +129,26 @@ func TestValidateRelayCandidate(t *testing.T) {
 			wantErr:   call.ErrNonRelayCandidate,
 		},
 		{
+			name:      "reject CGNAT lower boundary 100.64.0.0",
+			candidate: "candidate:1 1 udp 1000 100.64.0.0 443 typ relay",
+			wantErr:   call.ErrInvalidCandidateFormat,
+		},
+		{
+			name:      "reject CGNAT upper boundary 100.127.255.255",
+			candidate: "candidate:1 1 udp 1000 100.127.255.255 443 typ relay",
+			wantErr:   call.ErrInvalidCandidateFormat,
+		},
+		{
+			name:      "reject 0.0.0.0/8 this-network address",
+			candidate: "candidate:1 1 udp 1000 0.1.2.3 443 typ relay",
+			wantErr:   call.ErrInvalidCandidateFormat,
+		},
+		{
+			name:      "reject 240.0.0.0/4 reserved address",
+			candidate: "candidate:1 1 udp 1000 240.1.2.3 443 typ relay",
+			wantErr:   call.ErrInvalidCandidateFormat,
+		},
+		{
 			name:      "reject private ipv4 connection address",
 			candidate: "candidate:1 1 udp 1000 192.168.1.10 443 typ relay",
 			wantErr:   call.ErrInvalidCandidateFormat,
@@ -112,6 +156,11 @@ func TestValidateRelayCandidate(t *testing.T) {
 		{
 			name:      "reject loopback connection address",
 			candidate: "candidate:1 1 udp 1000 127.0.0.1 443 typ relay",
+			wantErr:   call.ErrInvalidCandidateFormat,
+		},
+		{
+			name:      "reject ipv4-mapped ipv6 private address",
+			candidate: "candidate:1 1 udp 1000 ::ffff:c0a8:101 443 typ relay",
 			wantErr:   call.ErrInvalidCandidateFormat,
 		},
 		{
@@ -150,7 +199,7 @@ func TestValidateRelayCandidate(t *testing.T) {
 			wantErr:   call.ErrInvalidCandidateFormat,
 		},
 		{
-			name:      "reject tab or double space",
+			name:      "reject double space",
 			candidate: "candidate:1 1 udp 100 203.0.113.10  443 typ relay",
 			wantErr:   call.ErrInvalidCandidateFormat,
 		},

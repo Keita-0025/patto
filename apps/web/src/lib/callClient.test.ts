@@ -9,6 +9,7 @@ function createFakePeerConnection() {
 	let capturedConfig: RTCConfiguration | null = null;
 	let handler: ((event: { candidate: RTCIceCandidate | null }) => void) | null =
 		null;
+	let remoteDescription: RTCSessionDescriptionInit | null = null;
 	const addedCandidates: RTCIceCandidateInit[] = [];
 	let closed = false;
 
@@ -16,7 +17,13 @@ function createFakePeerConnection() {
 		setOnIceCandidate(next) {
 			handler = next;
 		},
+		async setRemoteDescription(description) {
+			remoteDescription = description;
+		},
 		async addIceCandidate(candidate) {
+			if (!remoteDescription) {
+				throw new Error("InvalidStateError: remote description is not set");
+			}
 			addedCandidates.push(candidate);
 		},
 		close() {
@@ -42,6 +49,7 @@ function createFakePeerConnection() {
 			});
 		},
 		getConfig: () => capturedConfig,
+		getRemoteDescription: () => remoteDescription,
 		getAddedCandidates: () => addedCandidates,
 		isClosed: () => closed,
 	};
@@ -81,6 +89,9 @@ describe("createCallClient", () => {
 		fake.emitCandidate(
 			"candidate:5 1 udp 1677729535 203.0.113.10 54321 typ relay raddr 198.51.100.42 rport 54321",
 		);
+		fake.emitCandidate(
+			"candidate:6 1 udp 1677729535 ::ffff:c0a8:101 54321 typ relay raddr :: rport 0",
+		);
 		fake.emitCandidate(null);
 		fake.emitCandidate(
 			"candidate:4 1 udp 1677729535 203.0.113.10 54321 typ relay raddr 0.0.0.0 rport 0 generation 0",
@@ -99,12 +110,29 @@ describe("createCallClient", () => {
 		expect(fake.isClosed()).toBe(true);
 	});
 
-	it("rejects non-relay remote ICE candidates and rejects candidates after close", async () => {
+	it("requires remote description before adding relay candidates and rejects non-relay/closed candidates", async () => {
 		const fake = createFakePeerConnection();
 		const client = createCallClient({
 			iceServers: [turnServer],
 			onRelayIceCandidate: () => {},
 			createPeerConnection: fake.factory,
+		});
+
+		const validRelay: RelayIceCandidatePayload = {
+			candidate:
+				"candidate:4 1 udp 1677729535 203.0.113.10 54321 typ relay raddr 0.0.0.0 rport 0",
+			sdpMid: "0",
+			sdpMLineIndex: 0,
+		};
+
+		await expect(client.addRemoteIceCandidate(validRelay)).rejects.toThrow(
+			/InvalidStateError/,
+		);
+
+		await client.setRemoteDescription({ type: "offer", sdp: "v=0\r\n" });
+		expect(fake.getRemoteDescription()).toEqual({
+			type: "offer",
+			sdp: "v=0\r\n",
 		});
 
 		const rejected = await client.addRemoteIceCandidate({
@@ -116,22 +144,15 @@ describe("createCallClient", () => {
 		expect(rejected).toBe(false);
 		expect(fake.getAddedCandidates()).toHaveLength(0);
 
-		const accepted = await client.addRemoteIceCandidate({
-			candidate:
-				"candidate:4 1 udp 1677729535 203.0.113.10 54321 typ relay raddr 0.0.0.0 rport 0",
-			sdpMid: "0",
-			sdpMLineIndex: 0,
-		});
+		const accepted = await client.addRemoteIceCandidate(validRelay);
 		expect(accepted).toBe(true);
 		expect(fake.getAddedCandidates()).toHaveLength(1);
 
 		client.close();
-		const afterClose = await client.addRemoteIceCandidate({
-			candidate:
-				"candidate:4 1 udp 1677729535 203.0.113.10 54321 typ relay raddr 0.0.0.0 rport 0",
-			sdpMid: "0",
-			sdpMLineIndex: 0,
-		});
+		await expect(
+			client.setRemoteDescription({ type: "answer", sdp: "v=0\r\n" }),
+		).rejects.toThrow(/closed/);
+		const afterClose = await client.addRemoteIceCandidate(validRelay);
 		expect(afterClose).toBe(false);
 		expect(fake.getAddedCandidates()).toHaveLength(1);
 	});
