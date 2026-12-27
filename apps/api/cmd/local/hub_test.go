@@ -591,3 +591,146 @@ func TestIsAllowedOriginValidation(t *testing.T) {
 		})
 	}
 }
+
+func TestConcurrentRegisterConnKeepsHubAndStoreInSync(t *testing.T) {
+	store := NewInMemoryStore()
+	hub := NewHub(store, NewLocalCallProviderFromEnv())
+	srv := httptest.NewServer(newHandlerWithHub(hub))
+	defer srv.Close()
+
+	const sharedUserID = "323e4567-e89b-42d3-a456-426614174000"
+	const attempts = 8
+
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	conns := make([]*websocket.Conn, attempts)
+	var mu sync.Mutex
+
+	for i := range attempts {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws?userId=" + sharedUserID
+			c, resp, err := websocket.DefaultDialer.Dial(wsURL, nil)
+			if resp != nil && resp.Body != nil {
+				_ = resp.Body.Close()
+			}
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			conns[idx] = c
+			mu.Unlock()
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	defer func() {
+		for _, c := range conns {
+			if c != nil {
+				_ = c.Close()
+			}
+		}
+	}()
+
+	latest := dialTestClient(t, srv.URL, sharedUserID)
+	bob := dialTestClient(t, srv.URL, "")
+
+	latest.send(eventMatchJoin, matchJoinPayload{Nickname: "最新アリス"})
+	latest.expectEvent(eventMatchQueued, nil)
+	bob.send(eventMatchJoin, matchJoinPayload{Nickname: "ボブ"})
+
+	var aliceFound, bobFound matchFoundPayload
+	latest.expectEvent(eventMatchFound, &aliceFound)
+	bob.expectEvent(eventMatchFound, &bobFound)
+
+	if err := latest.conn.Close(); err != nil {
+		t.Fatalf("close latest: %v", err)
+	}
+	var peerLeft peerLeftPayload
+	bob.expectEvent(eventPeerLeft, &peerLeft)
+	if peerLeft.RoomID != bobFound.RoomID || peerLeft.Reason != "disconnected" {
+		t.Fatalf("expected peer.left disconnected on latest close, got %+v", peerLeft)
+	}
+}
+
+func TestMatchCancelAfterMatchFoundPreservesRoom(t *testing.T) {
+	store := NewInMemoryStore()
+	hub := NewHub(store, NewLocalCallProviderFromEnv())
+	srv := httptest.NewServer(newHandlerWithHub(hub))
+	defer srv.Close()
+
+	alice := dialTestClient(t, srv.URL, "")
+	bob := dialTestClient(t, srv.URL, "")
+
+	alice.send(eventMatchJoin, matchJoinPayload{Nickname: "アリス"})
+	alice.expectEvent(eventMatchQueued, nil)
+	bob.send(eventMatchJoin, matchJoinPayload{Nickname: "ボブ"})
+
+	var aliceFound, bobFound matchFoundPayload
+	alice.expectEvent(eventMatchFound, &aliceFound)
+	bob.expectEvent(eventMatchFound, &bobFound)
+
+	alice.send(eventMatchCancel, struct{}{})
+	alice.send(eventChatSend, chatSendPayload{RoomID: aliceFound.RoomID, Text: "キャンセル後も継続"})
+
+	var aliceMsg, bobMsg chatMessagePayload
+	alice.expectEvent(eventChatMessage, &aliceMsg)
+	bob.expectEvent(eventChatMessage, &bobMsg)
+	if aliceMsg.Text != "キャンセル後も継続" || bobMsg.Text != "キャンセル後も継続" {
+		t.Fatalf("expected active room preserved after late cancel: alice=%+v bob=%+v", aliceMsg, bobMsg)
+	}
+}
+
+func TestCallRejectAndEndOrderBeforeReRequest(t *testing.T) {
+	store := NewInMemoryStore()
+	hub := NewHub(store, NewLocalCallProviderFromEnv())
+	srv := httptest.NewServer(newHandlerWithHub(hub))
+	defer srv.Close()
+
+	alice := dialTestClient(t, srv.URL, "")
+	bob := dialTestClient(t, srv.URL, "")
+
+	alice.send(eventMatchJoin, matchJoinPayload{Nickname: "アリス"})
+	alice.expectEvent(eventMatchQueued, nil)
+	bob.send(eventMatchJoin, matchJoinPayload{Nickname: "ボブ"})
+
+	var aliceFound, bobFound matchFoundPayload
+	alice.expectEvent(eventMatchFound, &aliceFound)
+	bob.expectEvent(eventMatchFound, &bobFound)
+	roomID := aliceFound.RoomID
+
+	for i := range 10 {
+		alice.send(eventCallRequest, roomActionPayload{RoomID: roomID})
+		alice.expectEvent(eventCallRinging, nil)
+		bob.expectEvent(eventCallIncoming, nil)
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			alice.expectEvent(eventCallEnded, nil)
+			alice.send(eventCallRequest, roomActionPayload{RoomID: roomID})
+			alice.expectEvent(eventCallRinging, nil)
+		}()
+
+		if i%2 == 0 {
+			bob.send(eventCallReject, roomActionPayload{RoomID: roomID})
+		} else {
+			bob.send(eventCallEnd, roomActionPayload{RoomID: roomID})
+		}
+
+		first := bob.readEnvelope()
+		second := bob.readEnvelope()
+		<-done
+
+		if first.Type != eventCallEnded || second.Type != eventCallIncoming {
+			t.Fatalf("iter %d: expected [call.ended, call.incoming], got [%s, %s]", i, first.Type, second.Type)
+		}
+
+		bob.send(eventCallReject, roomActionPayload{RoomID: roomID})
+		alice.expectEvent(eventCallEnded, nil)
+		bob.expectEvent(eventCallEnded, nil)
+	}
+}

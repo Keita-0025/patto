@@ -150,28 +150,29 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Hub) register(conn *clientConn) {
-	h.mu.Lock()
-	prev := h.conns[conn.userID]
-	h.conns[conn.userID] = conn
-	h.mu.Unlock()
+	var prev *clientConn
+	h.store.RegisterConn(conn.userID, conn.id, func() {
+		h.mu.Lock()
+		prev = h.conns[conn.userID]
+		h.conns[conn.userID] = conn
+		h.mu.Unlock()
+	}, h.sendEvent)
 
 	if prev != nil {
 		prev.closeAndDrop()
 	}
-	h.store.RegisterConn(conn.userID, conn.id, h.sendEvent)
 }
 
 func (h *Hub) unregister(conn *clientConn) {
-	h.mu.Lock()
-	current, ok := h.conns[conn.userID]
-	removed := ok && current.id == conn.id
-	if removed {
-		delete(h.conns, conn.userID)
-	}
-	h.mu.Unlock()
+	h.store.CleanupConn(conn.userID, conn.id, func() {
+		h.mu.Lock()
+		if current, ok := h.conns[conn.userID]; ok && current.id == conn.id {
+			delete(h.conns, conn.userID)
+		}
+		h.mu.Unlock()
+	}, h.sendEvent)
 
 	conn.close()
-	h.store.CleanupConn(conn.userID, conn.id, h.sendEvent)
 }
 
 func (h *Hub) isActiveConn(conn *clientConn) bool {
@@ -316,8 +317,7 @@ func (h *Hub) handleMatchJoin(userID string, raw json.RawMessage) {
 }
 
 func (h *Hub) handleMatchCancel(userID string) {
-	h.store.CancelQueue(userID)
-	h.sendEvent(userID, eventMatchCancelled, struct{}{})
+	h.store.CancelQueue(userID, h.sendEvent)
 }
 
 func (h *Hub) handleChatSend(userID string, raw json.RawMessage) {
@@ -337,16 +337,9 @@ func (h *Hub) handleCallRequest(userID string, raw json.RawMessage) {
 		h.sendError(userID, "invalid_payload", "通話リクエストの形式が不正です")
 		return
 	}
-	res, err := h.store.RequestCall(userID, payload.RoomID)
-	if err != nil {
+	if _, err := h.store.RequestCall(userID, payload.RoomID, h.sendEvent); err != nil {
 		h.sendDomainError(userID, err)
-		return
 	}
-	h.sendEvent(userID, eventCallRinging, roomActionPayload{RoomID: res.RoomID})
-	h.sendEvent(res.PeerID, eventCallIncoming, callIncomingPayload{
-		RoomID:       res.RoomID,
-		FromNickname: res.FromNickname,
-	})
 }
 
 func (h *Hub) handleCallAccept(userID string, raw json.RawMessage) {
@@ -383,14 +376,9 @@ func (h *Hub) handleCallReject(userID string, raw json.RawMessage) {
 		h.sendError(userID, "invalid_payload", "通話拒否の形式が不正です")
 		return
 	}
-	res, err := h.store.RejectCall(userID, payload.RoomID)
-	if err != nil {
+	if _, err := h.store.RejectCall(userID, payload.RoomID, h.sendEvent); err != nil {
 		h.sendDomainError(userID, err)
-		return
 	}
-	ended := callEndedPayload{RoomID: res.RoomID, Reason: "rejected"}
-	h.sendEvent(res.PeerID, eventCallEnded, ended)
-	h.sendEvent(userID, eventCallEnded, ended)
 }
 
 func (h *Hub) handleCallEnd(userID string, raw json.RawMessage) {
@@ -399,14 +387,9 @@ func (h *Hub) handleCallEnd(userID string, raw json.RawMessage) {
 		h.sendError(userID, "invalid_payload", "通話終了の形式が不正です")
 		return
 	}
-	res, err := h.store.EndCall(userID, payload.RoomID)
-	if err != nil {
+	if _, err := h.store.EndCall(userID, payload.RoomID, h.sendEvent); err != nil {
 		h.sendDomainError(userID, err)
-		return
 	}
-	ended := callEndedPayload{RoomID: res.RoomID, Reason: "ended"}
-	h.sendEvent(res.PeerID, eventCallEnded, ended)
-	h.sendEvent(userID, eventCallEnded, ended)
 }
 
 func (h *Hub) handleWebRTCOffer(userID string, raw json.RawMessage) {

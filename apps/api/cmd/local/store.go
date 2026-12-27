@@ -105,10 +105,13 @@ func (s *InMemoryStore) Reports() []safety.ReportRecord {
 	return out
 }
 
-func (s *InMemoryStore) RegisterConn(userID string, connID uint64, emit emitFunc) {
+func (s *InMemoryStore) RegisterConn(userID string, connID uint64, onSwap func(), emit emitFunc) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if onSwap != nil {
+		onSwap()
+	}
 	prevID, hadPrev := s.userConn[userID]
 	s.userConn[userID] = connID
 	if !hadPrev || prevID == connID {
@@ -123,10 +126,13 @@ func (s *InMemoryStore) RegisterConn(userID string, connID uint64, emit emitFunc
 	}
 }
 
-func (s *InMemoryStore) CleanupConn(userID string, connID uint64, emit emitFunc) {
+func (s *InMemoryStore) CleanupConn(userID string, connID uint64, onRemove func(), emit emitFunc) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if onRemove != nil {
+		onRemove()
+	}
 	if current, ok := s.userConn[userID]; !ok || current != connID {
 		return
 	}
@@ -243,10 +249,24 @@ func (s *InMemoryStore) JoinQueue(userID string, rawNickname string, isConnected
 	}, nil
 }
 
-func (s *InMemoryStore) CancelQueue(userID string) bool {
+func (s *InMemoryStore) CancelQueue(userID string, emit emitFunc) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.queue.Remove(matching.UserID(userID))
+
+	removed := s.queue.Remove(matching.UserID(userID))
+	if removed {
+		if emit != nil {
+			emit(userID, eventMatchCancelled, struct{}{})
+		}
+		return true
+	}
+	if _, inRoom := s.userRoom[room.UserID(userID)]; inRoom {
+		return false
+	}
+	if emit != nil {
+		emit(userID, eventMatchCancelled, struct{}{})
+	}
+	return false
 }
 
 func (s *InMemoryStore) activeRoomForUserLocked(userID string, roomID string) (*activeRoom, room.UserID, error) {
@@ -318,7 +338,7 @@ func (s *InMemoryStore) ValidateChat(userID string, roomID string, rawText strin
 	return delivery, nil
 }
 
-func (s *InMemoryStore) RequestCall(userID string, roomID string) (callRequestResult, error) {
+func (s *InMemoryStore) RequestCall(userID string, roomID string, emit emitFunc) (callRequestResult, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -331,11 +351,19 @@ func (s *InMemoryStore) RequestCall(userID string, roomID string) (callRequestRe
 		return callRequestResult{}, err
 	}
 	ar.callSession = next
-	return callRequestResult{
+	res := callRequestResult{
 		RoomID:       string(ar.room.ID),
 		PeerID:       string(peerID),
 		FromNickname: ar.nicknames[room.UserID(userID)],
-	}, nil
+	}
+	if emit != nil {
+		emit(userID, eventCallRinging, roomActionPayload{RoomID: res.RoomID})
+		emit(res.PeerID, eventCallIncoming, callIncomingPayload{
+			RoomID:       res.RoomID,
+			FromNickname: res.FromNickname,
+		})
+	}
+	return res, nil
 }
 
 func (s *InMemoryStore) BeginAcceptCall(userID string, roomID string) (callAcceptResult, error) {
@@ -414,7 +442,7 @@ func (s *InMemoryStore) AbortAcceptCall(roomID string, callID uint64, emit emitF
 	return true
 }
 
-func (s *InMemoryStore) RejectCall(userID string, roomID string) (callEndResult, error) {
+func (s *InMemoryStore) RejectCall(userID string, roomID string, emit emitFunc) (callEndResult, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -427,13 +455,19 @@ func (s *InMemoryStore) RejectCall(userID string, roomID string) (callEndResult,
 		return callEndResult{}, err
 	}
 	ar.callSession = next
-	return callEndResult{
+	res := callEndResult{
 		RoomID: string(ar.room.ID),
 		PeerID: string(peerID),
-	}, nil
+	}
+	if emit != nil {
+		ended := callEndedPayload{RoomID: res.RoomID, Reason: "rejected"}
+		emit(res.PeerID, eventCallEnded, ended)
+		emit(userID, eventCallEnded, ended)
+	}
+	return res, nil
 }
 
-func (s *InMemoryStore) EndCall(userID string, roomID string) (callEndResult, error) {
+func (s *InMemoryStore) EndCall(userID string, roomID string, emit emitFunc) (callEndResult, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -446,10 +480,16 @@ func (s *InMemoryStore) EndCall(userID string, roomID string) (callEndResult, er
 		return callEndResult{}, err
 	}
 	ar.callSession = next
-	return callEndResult{
+	res := callEndResult{
 		RoomID: string(ar.room.ID),
 		PeerID: string(peerID),
-	}, nil
+	}
+	if emit != nil {
+		ended := callEndedPayload{RoomID: res.RoomID, Reason: "ended"}
+		emit(res.PeerID, eventCallEnded, ended)
+		emit(userID, eventCallEnded, ended)
+	}
+	return res, nil
 }
 
 func (s *InMemoryStore) PrepareOffer(userID string, roomID string, sdp string) (string, string, error) {

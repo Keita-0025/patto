@@ -3,6 +3,14 @@ export const MAX_NICKNAME_LENGTH = 24;
 export const MAX_CHAT_MESSAGE_LENGTH = 500;
 export const MAX_REPORT_REASON_LENGTH = 300;
 
+export function countCodePoints(value: string): number {
+	return Array.from(value).length;
+}
+
+export function isWithinCodePointLimit(value: string, max: number): boolean {
+	return countCodePoints(value.trim()) <= max;
+}
+
 export interface IceServerConfig {
 	urls: string | string[];
 	username?: string;

@@ -13,6 +13,8 @@ import {
 } from "../domain/appState";
 import {
 	type ChatMessageItem,
+	countCodePoints,
+	isWithinCodePointLimit,
 	MAX_CHAT_MESSAGE_LENGTH,
 	MAX_REPORT_REASON_LENGTH,
 } from "../domain/protocol";
@@ -90,6 +92,13 @@ export function ChatScreen({
 	const lastMessageId = messages.at(-1)?.messageId ?? null;
 	const disconnected = connectionStatus !== "open";
 	const cannotSend = peerLeft || disconnected;
+	const draftCount = countCodePoints(draft.trim());
+	const draftTooLong = !isWithinCodePointLimit(draft, MAX_CHAT_MESSAGE_LENGTH);
+	const reportCount = countCodePoints(reportReason.trim());
+	const reportTooLong = !isWithinCodePointLimit(
+		reportReason,
+		MAX_REPORT_REASON_LENGTH,
+	);
 
 	useEffect(() => {
 		if (!lastMessageId) {
@@ -126,7 +135,7 @@ export function ChatScreen({
 
 	const submitMessage = () => {
 		const trimmed = draft.trim();
-		if (trimmed === "" || cannotSend) {
+		if (trimmed === "" || cannotSend || draftTooLong) {
 			return;
 		}
 		onSendMessage(trimmed);
@@ -152,7 +161,7 @@ export function ChatScreen({
 	const handleReportSubmit = (event: FormEvent) => {
 		event.preventDefault();
 		const trimmed = reportReason.trim();
-		if (trimmed === "") {
+		if (trimmed === "" || reportTooLong) {
 			return;
 		}
 		onReportPeer(trimmed);
@@ -387,30 +396,37 @@ export function ChatScreen({
 						<textarea
 							className="patto-textarea patto-report-input"
 							aria-label="通報の理由"
+							aria-invalid={reportTooLong}
 							rows={2}
-							maxLength={MAX_REPORT_REASON_LENGTH}
 							placeholder="通報の理由を入力してください"
 							value={reportReason}
 							onChange={(event) => setReportReason(event.target.value)}
 						/>
-						<div className="patto-panel-actions">
-							<button
-								type="submit"
-								className="patto-btn patto-btn-sm patto-btn-danger"
-								disabled={reportReason.trim() === ""}
+						<div className="patto-panel-footer">
+							<span
+								className={`patto-char-count ${reportTooLong ? "patto-char-count-over" : ""}`}
 							>
-								通報を送信
-							</button>
-							<button
-								type="button"
-								className="patto-btn patto-btn-sm patto-btn-secondary"
-								onClick={() => {
-									setReportOpen(false);
-									setReportReason("");
-								}}
-							>
-								閉じる
-							</button>
+								{reportCount} / {MAX_REPORT_REASON_LENGTH}
+							</span>
+							<div className="patto-panel-actions">
+								<button
+									type="submit"
+									className="patto-btn patto-btn-sm patto-btn-danger"
+									disabled={reportReason.trim() === "" || reportTooLong}
+								>
+									通報を送信
+								</button>
+								<button
+									type="button"
+									className="patto-btn patto-btn-sm patto-btn-secondary"
+									onClick={() => {
+										setReportOpen(false);
+										setReportReason("");
+									}}
+								>
+									閉じる
+								</button>
+							</div>
 						</div>
 					</form>
 				)}
@@ -446,27 +462,36 @@ export function ChatScreen({
 				</div>
 
 				<form className="patto-composer" onSubmit={handleFormSubmit}>
-					<textarea
-						className="patto-composer-input"
-						aria-label="メッセージ入力"
-						rows={1}
-						maxLength={MAX_CHAT_MESSAGE_LENGTH}
-						disabled={cannotSend}
-						placeholder={
-							disconnected
-								? "再接続を待っています…"
-								: peerLeft
-									? "相手が退出したため送信できません"
-									: "メッセージを入力（Enter で送信）"
-						}
-						value={draft}
-						onChange={(event) => setDraft(event.target.value)}
-						onKeyDown={handleInputKeyDown}
-					/>
+					<div className="patto-composer-field">
+						<textarea
+							className="patto-composer-input"
+							aria-label="メッセージ入力"
+							aria-invalid={draftTooLong}
+							rows={1}
+							disabled={cannotSend}
+							placeholder={
+								disconnected
+									? "再接続を待っています…"
+									: peerLeft
+										? "相手が退出したため送信できません"
+										: "メッセージを入力（Enter で送信）"
+							}
+							value={draft}
+							onChange={(event) => setDraft(event.target.value)}
+							onKeyDown={handleInputKeyDown}
+						/>
+						{draftCount > 0 && (
+							<span
+								className={`patto-char-count patto-composer-count ${draftTooLong ? "patto-char-count-over" : ""}`}
+							>
+								{draftCount} / {MAX_CHAT_MESSAGE_LENGTH}
+							</span>
+						)}
+					</div>
 					<button
 						type="submit"
 						className="patto-btn patto-btn-primary patto-composer-send"
-						disabled={cannotSend || draft.trim() === ""}
+						disabled={cannotSend || draft.trim() === "" || draftTooLong}
 					>
 						送信
 					</button>

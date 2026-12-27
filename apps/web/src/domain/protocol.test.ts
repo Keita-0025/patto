@@ -1,5 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { parseServerEvent, serializeClientEvent } from "./protocol";
+import {
+	countCodePoints,
+	isWithinCodePointLimit,
+	MAX_CHAT_MESSAGE_LENGTH,
+	MAX_NICKNAME_LENGTH,
+	MAX_REPORT_REASON_LENGTH,
+	parseServerEvent,
+	serializeClientEvent,
+} from "./protocol";
 
 describe("protocol boundary parser", () => {
 	it("serializes client events as type/payload JSON", () => {
@@ -107,5 +115,31 @@ describe("protocol boundary parser", () => {
 				}),
 			),
 		).toBeNull();
+	});
+
+	it("counts Unicode code points for surrogate-pair emoji consistently with server rune limits", () => {
+		const emoji24 = "😀".repeat(MAX_NICKNAME_LENGTH);
+		expect(emoji24.length).toBe(MAX_NICKNAME_LENGTH * 2);
+		expect(countCodePoints(emoji24)).toBe(MAX_NICKNAME_LENGTH);
+		expect(isWithinCodePointLimit(emoji24, MAX_NICKNAME_LENGTH)).toBe(true);
+		expect(isWithinCodePointLimit(`${emoji24}😀`, MAX_NICKNAME_LENGTH)).toBe(
+			false,
+		);
+
+		const emoji300 = "😀".repeat(MAX_REPORT_REASON_LENGTH);
+		expect(isWithinCodePointLimit(emoji300, MAX_REPORT_REASON_LENGTH)).toBe(
+			true,
+		);
+		expect(
+			isWithinCodePointLimit(`${emoji300}😀`, MAX_REPORT_REASON_LENGTH),
+		).toBe(false);
+
+		const emoji500 = "😀".repeat(MAX_CHAT_MESSAGE_LENGTH);
+		expect(isWithinCodePointLimit(emoji500, MAX_CHAT_MESSAGE_LENGTH)).toBe(
+			true,
+		);
+		expect(
+			isWithinCodePointLimit(`${emoji500}😀`, MAX_CHAT_MESSAGE_LENGTH),
+		).toBe(false);
 	});
 });

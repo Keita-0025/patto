@@ -538,6 +538,8 @@ body {
 	flex-direction: column;
 	gap: 10px;
 	flex-shrink: 0;
+	max-height: 45%;
+	overflow-y: auto;
 }
 
 .patto-panel-title {
@@ -578,12 +580,56 @@ body {
 .patto-report-input {
 	resize: vertical;
 	min-height: 60px;
+	max-height: 180px;
+	overflow-y: auto;
+}
+
+.patto-panel-footer {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 10px;
+	flex-wrap: wrap;
 }
 
 .patto-panel-actions {
 	display: flex;
 	gap: 8px;
 	justify-content: flex-end;
+}
+
+.patto-field-header {
+	display: flex;
+	align-items: baseline;
+	justify-content: space-between;
+	gap: 8px;
+}
+
+.patto-char-count {
+	font-size: 0.78rem;
+	color: var(--ink-muted);
+	font-variant-numeric: tabular-nums;
+}
+
+.patto-char-count-over {
+	color: var(--danger);
+	font-weight: 700;
+}
+
+.patto-field-error {
+	font-size: 0.8rem;
+	color: var(--danger);
+}
+
+.patto-composer-field {
+	flex: 1 1 auto;
+	display: flex;
+	flex-direction: column;
+	gap: 4px;
+}
+
+.patto-composer-count {
+	align-self: flex-end;
 }
 
 .patto-message-list {
