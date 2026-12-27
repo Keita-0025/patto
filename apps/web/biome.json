@@ -1,0 +1,76 @@
+{
+	"$schema": "https://biomejs.dev/schemas/2.6.12/schema.json",
+	"files": {
+		"includes": ["**", "!dist", "!node_modules", "!pnpm-lock.yaml"]
+	},
+	"formatter": {
+		"enabled": true,
+		"indentStyle": "tab"
+	},
+	"linter": {
+		"enabled": true,
+		"rules": {
+			"preset": "recommended",
+			"security": {
+				"noDangerouslySetInnerHtml": "error"
+			},
+			"suspicious": {
+				"noSkippedTests": "error",
+				"noFocusedTests": "error"
+			},
+			"style": {
+				"noRestrictedGlobals": {
+					"level": "error",
+					"options": {
+						"deniedGlobals": {
+							"RTCPeerConnection": "Use src/lib/callClient.ts instead of direct RTCPeerConnection.",
+							"webkitRTCPeerConnection": "Use src/lib/callClient.ts instead of direct webkitRTCPeerConnection.",
+							"mozRTCPeerConnection": "Use src/lib/callClient.ts instead of direct mozRTCPeerConnection.",
+							"WebSocket": "Use src/lib/wsClient.ts instead of direct WebSocket."
+						}
+					}
+				}
+			}
+		}
+	},
+	"overrides": [
+		{
+			"includes": ["src/lib/callClient.ts"],
+			"linter": {
+				"rules": {
+					"style": {
+						"noRestrictedGlobals": {
+							"level": "error",
+							"options": {
+								"deniedGlobals": {
+									"webkitRTCPeerConnection": "Use standard RTCPeerConnection inside src/lib/callClient.ts.",
+									"mozRTCPeerConnection": "Use standard RTCPeerConnection inside src/lib/callClient.ts.",
+									"WebSocket": "Use src/lib/wsClient.ts instead of direct WebSocket."
+								}
+							}
+						}
+					}
+				}
+			}
+		},
+		{
+			"includes": ["src/lib/wsClient.ts"],
+			"linter": {
+				"rules": {
+					"style": {
+						"noRestrictedGlobals": {
+							"level": "error",
+							"options": {
+								"deniedGlobals": {
+									"RTCPeerConnection": "Use src/lib/callClient.ts instead of direct RTCPeerConnection.",
+									"webkitRTCPeerConnection": "Use src/lib/callClient.ts instead of direct webkitRTCPeerConnection.",
+									"mozRTCPeerConnection": "Use src/lib/callClient.ts instead of direct mozRTCPeerConnection."
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	]
+}
