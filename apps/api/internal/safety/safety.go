@@ -4,11 +4,18 @@ import (
 	"errors"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
+const MaxReportReasonRunes = 300
+
 var (
-	ErrInvalidUserID = errors.New("safety: invalid user id")
-	ErrSelfBlock     = errors.New("safety: cannot block self")
+	ErrInvalidUserID       = errors.New("safety: invalid user id")
+	ErrSelfBlock           = errors.New("safety: cannot block self")
+	ErrSelfReport          = errors.New("safety: cannot report self")
+	ErrEmptyReportReason   = errors.New("safety: empty report reason")
+	ErrReportReasonTooLong = errors.New("safety: report reason too long")
 )
 
 type UserID string
@@ -26,6 +33,14 @@ type BanRecord struct {
 	CreatedAt time.Time
 }
 
+type ReportRecord struct {
+	ReporterID UserID
+	TargetID   UserID
+	RoomID     string
+	Reason     string
+	CreatedAt  time.Time
+}
+
 func isValidID(raw string) bool {
 	return raw != "" && strings.TrimSpace(raw) == raw
 }
@@ -41,6 +56,37 @@ func NewBlock(blockerID, blockedID UserID, now time.Time) (BlockRecord, error) {
 		BlockerID: blockerID,
 		BlockedID: blockedID,
 		CreatedAt: now,
+	}, nil
+}
+
+func NewReport(reporterID, targetID UserID, roomID, reason string, now time.Time) (ReportRecord, error) {
+	if !isValidID(string(reporterID)) || !isValidID(string(targetID)) || !isValidID(roomID) {
+		return ReportRecord{}, ErrInvalidUserID
+	}
+	if reporterID == targetID {
+		return ReportRecord{}, ErrSelfReport
+	}
+	var b strings.Builder
+	b.Grow(len(reason))
+	for _, r := range reason {
+		if unicode.IsControl(r) && r != '\n' {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	cleaned := strings.TrimSpace(b.String())
+	if cleaned == "" {
+		return ReportRecord{}, ErrEmptyReportReason
+	}
+	if utf8.RuneCountInString(cleaned) > MaxReportReasonRunes {
+		return ReportRecord{}, ErrReportReasonTooLong
+	}
+	return ReportRecord{
+		ReporterID: reporterID,
+		TargetID:   targetID,
+		RoomID:     roomID,
+		Reason:     cleaned,
+		CreatedAt:  now,
 	}, nil
 }
 

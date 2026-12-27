@@ -183,4 +183,96 @@ describe("createCallClient", () => {
 			}),
 		).toThrow(/missing host/);
 	});
+
+	it("creates SDP offer/answer, attaches audio tracks, and forwards connection state", async () => {
+		const addedTracks: unknown[] = [];
+		let localDesc: RTCSessionDescriptionInit | null = null;
+		const stateHandlers: Array<(state: RTCPeerConnectionState) => void> = [];
+		const seenStates: RTCPeerConnectionState[] = [];
+
+		const pc: PeerConnectionLike = {
+			setOnIceCandidate() {},
+			async setRemoteDescription() {},
+			async addIceCandidate() {},
+			addTrack(track) {
+				addedTracks.push(track);
+			},
+			async createOffer() {
+				return { type: "offer", sdp: "v=0\r\ns=offer\r\n" };
+			},
+			async createAnswer() {
+				return { type: "answer", sdp: "v=0\r\ns=answer\r\n" };
+			},
+			async setLocalDescription(desc) {
+				localDesc = desc;
+			},
+			setOnConnectionStateChange(cb) {
+				stateHandlers.length = 0;
+				if (cb) {
+					stateHandlers.push(cb);
+				}
+			},
+			close() {},
+		};
+
+		const client = createCallClient({
+			iceServers: [turnServer],
+			onRelayIceCandidate: () => {},
+			onConnectionStateChange: (s) => seenStates.push(s),
+			createPeerConnection: () => pc,
+		});
+
+		const fakeTrack = { kind: "audio" } as MediaStreamTrack;
+		const fakeStream = {
+			getAudioTracks: () => [fakeTrack],
+		} as MediaStream;
+
+		client.attachLocalStream(fakeStream);
+		expect(addedTracks).toEqual([fakeTrack]);
+
+		const offerSdp = await client.createOffer();
+		expect(offerSdp).toBe("v=0\r\ns=offer\r\n");
+		expect(localDesc).toEqual({ type: "offer", sdp: "v=0\r\ns=offer\r\n" });
+
+		const answerSdp = await client.createAnswer();
+		expect(answerSdp).toBe("v=0\r\ns=answer\r\n");
+
+		stateHandlers[0]?.("connected");
+		expect(seenStates).toEqual(["connected"]);
+
+		client.close();
+		stateHandlers[0]?.("failed");
+		expect(seenStates).toEqual(["connected"]);
+	});
+
+	it("rejects non-relay a=candidate lines embedded in SDP and unclosed IPv6 TURN host", async () => {
+		const fake = createFakePeerConnection();
+		expect(() =>
+			createCallClient({
+				iceServers: [{ urls: "turn:[unclosed" }],
+				onRelayIceCandidate: () => {},
+				createPeerConnection: fake.factory,
+			}),
+		).toThrow(/invalid IPv6 host/);
+
+		const client = createCallClient({
+			iceServers: [turnServer],
+			onRelayIceCandidate: () => {},
+			createPeerConnection: fake.factory,
+		});
+
+		await expect(
+			client.setRemoteDescription({
+				type: "offer",
+				sdp: "v=0\r\na=candidate:1 1 udp 2122260223 203.0.113.10 54321 typ host generation 0\r\n",
+			}),
+		).rejects.toThrow(/non-relay candidate in SDP/);
+
+		await expect(
+			client.setRemoteDescription({
+				type: "offer",
+				sdp: "v=0\r\na=candidate:4 1 udp 1677729535 203.0.113.10 54321 typ relay raddr 0.0.0.0 rport 0\r\n",
+			}),
+		).resolves.toBeUndefined();
+	});
 });
