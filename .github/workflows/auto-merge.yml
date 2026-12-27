@@ -1,0 +1,86 @@
+name: Auto Merge Gate
+
+on:
+  workflow_run:
+    workflows:
+      - CI
+    types:
+      - completed
+  check_suite:
+    types:
+      - completed
+  pull_request_target:
+    types:
+      - opened
+      - reopened
+      - synchronize
+      - ready_for_review
+      - unlabeled
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: "Pull Request number to evaluate"
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: auto-merge-gate-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  auto-merge-gate:
+    name: Fail-Closed Auto-merge Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    if: >-
+      (
+        github.event_name == 'pull_request_target'
+        && github.event.pull_request.head.repo != null
+        && github.event.pull_request.head.repo.full_name == github.repository
+        && github.event.pull_request.base.ref == github.event.repository.default_branch
+      )
+      || (
+        github.event_name == 'workflow_run'
+        && github.event.workflow_run.conclusion == 'success'
+        && github.event.workflow_run.head_repository != null
+        && github.event.workflow_run.head_repository.full_name == github.repository
+        && (
+          github.event.workflow_run.event == 'pull_request'
+          || (
+            github.event.workflow_run.event == 'push'
+            && github.event.workflow_run.head_branch == github.event.repository.default_branch
+          )
+        )
+      )
+      || (
+        github.event_name == 'check_suite'
+        && github.event.check_suite.app.slug == 'coderabbitai'
+        && github.event.check_suite.conclusion == 'success'
+      )
+      || github.event_name == 'workflow_dispatch'
+    permissions:
+      actions: read
+      checks: read
+      contents: write
+      issues: write
+      pull-requests: write
+    steps:
+      - name: Checkout default branch only
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+
+      - name: Run Fail-Closed Auto-merge Gate
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          INPUT_PR_NUMBER: ${{ inputs.pr_number }}
+        run: node scripts/ci/check-auto-merge-gate.mjs
