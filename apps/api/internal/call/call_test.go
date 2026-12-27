@@ -258,3 +258,106 @@ func TestValidateRelayCandidate(t *testing.T) {
 		})
 	}
 }
+
+func TestCallSessionLifecycle(t *testing.T) {
+	s := call.NewSession()
+	s, err := s.Request("user-a", "user-b")
+	if err != nil {
+		t.Fatalf("request call: %v", err)
+	}
+	if s.State != call.StateOffering || s.CanRelaySignaling() {
+		t.Fatalf("unexpected offering state: %+v", s)
+	}
+
+	if _, acceptErr := s.Accept("user-a"); !errors.Is(acceptErr, call.ErrUnauthorizedActor) {
+		t.Fatalf("caller must not accept own request: got %v", acceptErr)
+	}
+	if _, rejectErr := s.Reject("user-a"); !errors.Is(rejectErr, call.ErrUnauthorizedActor) {
+		t.Fatalf("caller must not reject own request: got %v", rejectErr)
+	}
+
+	s, err = s.Accept("user-b")
+	if err != nil {
+		t.Fatalf("accept call: %v", err)
+	}
+	if s.State != call.StateConnecting || !s.CanRelaySignaling() {
+		t.Fatalf("unexpected connecting state: %+v", s)
+	}
+
+	s, err = s.MarkActive()
+	if err != nil {
+		t.Fatalf("mark active: %v", err)
+	}
+	if s.State != call.StateActive || !s.CanRelaySignaling() {
+		t.Fatalf("unexpected active state: %+v", s)
+	}
+
+	if _, endErr := s.End("user-c"); !errors.Is(endErr, call.ErrUnauthorizedActor) {
+		t.Fatalf("outsider must not end call: got %v", endErr)
+	}
+	s, err = s.End("user-a")
+	if err != nil {
+		t.Fatalf("end call: %v", err)
+	}
+	if s.State != call.StateEnded || s.CanRelaySignaling() {
+		t.Fatalf("unexpected ended state: %+v", s)
+	}
+
+	restarted, err := s.Request("user-b", "user-a")
+	if err != nil {
+		t.Fatalf("restart call after end: %v", err)
+	}
+	if restarted.State != call.StateOffering || restarted.CallerID != "user-b" || restarted.CallID != 2 {
+		t.Fatalf("unexpected restarted session: %+v", restarted)
+	}
+	if _, padErr := restarted.Request(" user-a ", "user-b"); !errors.Is(padErr, call.ErrUnauthorizedActor) {
+		t.Fatalf("padded actor id must be rejected: got %v", padErr)
+	}
+	prov, err := restarted.BeginAccept("user-a")
+	if err != nil {
+		t.Fatalf("begin accept: %v", err)
+	}
+	if prov.CanRelaySignaling() {
+		t.Fatal("signaling must stay disabled during provisioning")
+	}
+	if _, wrongIDErr := prov.CompleteAccept(999); !errors.Is(wrongIDErr, call.ErrInvalidTransition) {
+		t.Fatalf("wrong call id must not complete accept: got %v", wrongIDErr)
+	}
+	if _, wrongAbortErr := prov.AbortProvisioning(999); !errors.Is(wrongAbortErr, call.ErrInvalidTransition) {
+		t.Fatalf("wrong call id must not abort provisioning: got %v", wrongAbortErr)
+	}
+	aborted, err := prov.AbortProvisioning(prov.CallID)
+	if err != nil || aborted.State != call.StateEnded {
+		t.Fatalf("abort provisioning failed: state=%+v err=%v", aborted, err)
+	}
+}
+
+func TestValidateSDP(t *testing.T) {
+	if err := call.ValidateSDP("offer", "v=0\r\no=- 1 1 IN IP4 0.0.0.0\r\n"); err != nil {
+		t.Fatalf("valid offer rejected: %v", err)
+	}
+	if err := call.ValidateSDP("offer", "v=0\r\na=candidate:4 1 udp 1677729535 203.0.113.10 54321 typ relay raddr 0.0.0.0 rport 0\r\n"); err != nil {
+		t.Fatalf("valid relay candidate in SDP rejected: %v", err)
+	}
+	if err := call.ValidateSDP("answer", "v=0\r\n"); err != nil {
+		t.Fatalf("valid answer rejected: %v", err)
+	}
+	if err := call.ValidateSDP("offer", "v=0\r\na=candidate:1 1 udp 2122260223 203.0.113.10 54321 typ host generation 0\r\n"); !errors.Is(err, call.ErrNonRelayCandidate) {
+		t.Fatalf("host candidate in SDP must be rejected: got %v", err)
+	}
+	if err := call.ValidateSDP("answer", "v=0\r\nA=CANDIDATE:1 1 udp 1677729535 203.0.113.10 54321 typ relay raddr 198.51.100.42 rport 0\r\n"); !errors.Is(err, call.ErrNonRelayCandidate) {
+		t.Fatalf("raddr leak in SDP must be rejected: got %v", err)
+	}
+	if err := call.ValidateSDP("pranswer", "v=0\r\n"); !errors.Is(err, call.ErrInvalidSDP) {
+		t.Fatalf("invalid sdp kind accepted: %v", err)
+	}
+	if err := call.ValidateSDP("offer", "   "); !errors.Is(err, call.ErrInvalidSDP) {
+		t.Fatalf("empty sdp accepted: %v", err)
+	}
+	if err := call.ValidateSDP("offer", "v=0\x00"); !errors.Is(err, call.ErrInvalidSDP) {
+		t.Fatalf("nul sdp accepted: %v", err)
+	}
+	if err := call.ValidateSDP("offer", strings.Repeat("a", call.MaxSDPLength+1)); !errors.Is(err, call.ErrInvalidSDP) {
+		t.Fatalf("oversized sdp accepted: %v", err)
+	}
+}

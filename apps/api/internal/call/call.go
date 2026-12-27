@@ -1,6 +1,7 @@
 package call
 
 import (
+	"context"
 	"errors"
 	"net/netip"
 	"strconv"
@@ -12,12 +13,15 @@ var (
 	ErrEmptyCandidate         = errors.New("call: empty ice candidate")
 	ErrInvalidCandidateFormat = errors.New("call: invalid ice candidate format")
 	ErrNonRelayCandidate      = errors.New("call: non-relay ice candidate rejected")
+	ErrUnauthorizedActor      = errors.New("call: actor not allowed")
+	ErrInvalidSDP             = errors.New("call: invalid sdp")
 )
 
 const (
 	maxFoundationLen = 32
 	maxComponentID   = 256
 	maxPriority      = 2147483647
+	MaxSDPLength     = 65536
 )
 
 type State string
@@ -77,6 +81,169 @@ func Transition(current State, event Event) (State, error) {
 		return "", ErrInvalidTransition
 	}
 	return next, nil
+}
+
+type ICEServer struct {
+	URLs       []string `json:"urls"`
+	Username   string   `json:"username,omitempty"`
+	Credential string   `json:"credential,omitempty"`
+}
+
+type SessionCredentials struct {
+	ICEServers []ICEServer `json:"iceServers"`
+	TTLSeconds int         `json:"ttlSeconds"`
+}
+
+type Provider interface {
+	IssueCredentials(ctx context.Context, roomID string, userID string) (SessionCredentials, error)
+}
+
+type Session struct {
+	CallID       uint64
+	CallerID     string
+	CalleeID     string
+	State        State
+	Provisioning bool
+}
+
+func NewSession() Session {
+	return Session{State: StateIdle}
+}
+
+func isValidActorID(raw string) bool {
+	return raw != "" && strings.TrimSpace(raw) == raw
+}
+
+func (s Session) Request(callerID, calleeID string) (Session, error) {
+	if !isValidActorID(callerID) || !isValidActorID(calleeID) || callerID == calleeID {
+		return Session{}, ErrUnauthorizedActor
+	}
+	base := s.State
+	if base == "" || base == StateEnded {
+		base = StateIdle
+	}
+	next, err := Transition(base, EventStartOffer)
+	if err != nil {
+		return Session{}, err
+	}
+	return Session{
+		CallID:       s.CallID + 1,
+		CallerID:     callerID,
+		CalleeID:     calleeID,
+		State:        next,
+		Provisioning: false,
+	}, nil
+}
+
+func (s Session) BeginAccept(actorID string) (Session, error) {
+	if actorID != s.CalleeID {
+		return Session{}, ErrUnauthorizedActor
+	}
+	if s.Provisioning {
+		return Session{}, ErrInvalidTransition
+	}
+	if _, err := Transition(s.State, EventAccept); err != nil {
+		return Session{}, err
+	}
+	s.Provisioning = true
+	return s, nil
+}
+
+func (s Session) CompleteAccept(callID uint64) (Session, error) {
+	if s.CallID != callID || !s.Provisioning {
+		return Session{}, ErrInvalidTransition
+	}
+	next, err := Transition(s.State, EventAccept)
+	if err != nil {
+		return Session{}, err
+	}
+	s.State = next
+	s.Provisioning = false
+	return s, nil
+}
+
+func (s Session) AbortProvisioning(callID uint64) (Session, error) {
+	if s.CallID != callID || !s.Provisioning {
+		return Session{}, ErrInvalidTransition
+	}
+	next, err := Transition(s.State, EventEnd)
+	if err != nil {
+		return Session{}, err
+	}
+	s.State = next
+	s.Provisioning = false
+	return s, nil
+}
+
+func (s Session) Accept(actorID string) (Session, error) {
+	started, err := s.BeginAccept(actorID)
+	if err != nil {
+		return Session{}, err
+	}
+	return started.CompleteAccept(started.CallID)
+}
+
+func (s Session) Reject(actorID string) (Session, error) {
+	if actorID != s.CalleeID {
+		return Session{}, ErrUnauthorizedActor
+	}
+	next, err := Transition(s.State, EventReject)
+	if err != nil {
+		return Session{}, err
+	}
+	s.State = next
+	s.Provisioning = false
+	return s, nil
+}
+
+func (s Session) MarkActive() (Session, error) {
+	if s.State == StateActive {
+		return s, nil
+	}
+	next, err := Transition(s.State, EventConnect)
+	if err != nil {
+		return Session{}, err
+	}
+	s.State = next
+	return s, nil
+}
+
+func (s Session) End(actorID string) (Session, error) {
+	if actorID != s.CallerID && actorID != s.CalleeID {
+		return Session{}, ErrUnauthorizedActor
+	}
+	next, err := Transition(s.State, EventEnd)
+	if err != nil {
+		return Session{}, err
+	}
+	s.State = next
+	s.Provisioning = false
+	return s, nil
+}
+
+func (s Session) CanRelaySignaling() bool {
+	return !s.Provisioning && (s.State == StateConnecting || s.State == StateActive)
+}
+
+func ValidateSDP(kind string, sdp string) error {
+	if kind != "offer" && kind != "answer" {
+		return ErrInvalidSDP
+	}
+	if strings.TrimSpace(sdp) == "" || len(sdp) > MaxSDPLength || strings.ContainsRune(sdp, 0) {
+		return ErrInvalidSDP
+	}
+	normalized := strings.ReplaceAll(sdp, "\r\n", "\n")
+	for _, rawLine := range strings.Split(normalized, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if !strings.HasPrefix(strings.ToLower(line), "a=candidate:") {
+			continue
+		}
+		candidate := "candidate:" + line[len("a=candidate:"):]
+		if err := ValidateRelayCandidate(candidate); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 type ICECandidate struct {
