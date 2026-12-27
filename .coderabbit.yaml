@@ -1,0 +1,44 @@
+language: ja-JP
+reviews:
+  profile: assertive
+  request_changes_workflow: true
+  fail_commit_status: true
+  high_level_summary: true
+  poem: false
+  review_status: true
+  path_filters:
+    - "!docs/**"
+    - "!**/*.md"
+    - "!**/pnpm-lock.yaml"
+    - "!**/go.sum"
+  auto_review:
+    enabled: true
+    drafts: false
+    ignore_usernames:
+      - "renovate"
+      - "renovate[bot]"
+      - "dependabot[bot]"
+  path_instructions:
+    - path: "apps/api/**"
+      instructions: |
+        以下を重点的にチェックしてください：
+        1. 業務モジュール（matching / room / call / safety）から AWS SDK・net/http・DB 実装への直接/間接依存がないか。
+        2. TURN 親鍵（API Token）のハードコード・ログ出力・レスポンス混入、TTL 省略（24h 既定）や発行レート制限漏れがないか。
+        3. DynamoDB マッチングの競合（二重マッチ）や、切断後・BAN 済みユーザーからのメッセージ/通話通過がないか。
+        4. WebRTC シグナリング中継で `relay` 以外の ICE candidate（host/srflx/prflx）を通してしまっていないか。
+        5. 不要な説明コメント・残骸コード・無断の //nolint 追加がないか。
+    - path: "apps/web/src/**"
+      instructions: |
+        以下を重点的にチェックしてください：
+        1. src/lib/callClient.ts・wsClient.ts 以外での RTCPeerConnection / WebSocket 直接利用がないか。
+        2. iceTransportPolicy: "relay" の削除・上書きや stun: サーバー追加による IP 漏洩リスクがないか。
+        3. VITE_ プレフィックスでの秘密鍵・トークン埋め込みや、チャット本文の HTML 解釈（XSS）・外部URL自動展開（IP漏洩）がないか。
+        4. 不要な説明コメント・バレルファイル（index.ts での一括 re-export）・無断の biome-ignore/@ts-ignore がないか。
+    - path: "**/*test*"
+      instructions: |
+        実時間待ち（sleep / 実タイマー）、モック呼び出し回数だけを見る無意味なテスト、UIスナップショットテスト、およびテスト削除・skip（.skip/.only/.todo/t.Skip）がないか確認すること。
+    - path: ".github/**"
+      instructions: |
+        Public リポジトリ前提で、外部フォーク PR からの秘密情報窃取・権限昇格・Action の SHA 未固定・必須チェック迂回リスクがないか厳格に確認すること。
+chat:
+  auto_reply: true
