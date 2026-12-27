@@ -74,3 +74,33 @@ func TestRoomValidationAndZeroValue(t *testing.T) {
 		t.Fatalf("expected ErrAlreadyClosed for zero Room, got %v", err)
 	}
 }
+
+func TestValidateChatMessage(t *testing.T) {
+	if _, err := room.ValidateChatMessage("   \r\n\t  "); !errors.Is(err, room.ErrEmptyMessage) {
+		t.Fatalf("expected ErrEmptyMessage, got %v", err)
+	}
+
+	exact500 := ""
+	for range room.MaxMessageRunes {
+		exact500 += "あ"
+	}
+	got, err := room.ValidateChatMessage("  " + exact500 + "\r\n")
+	if err != nil {
+		t.Fatalf("expected 500 runes to pass, got %v", err)
+	}
+	if got != exact500 {
+		t.Fatalf("unexpected normalized message length: %d", len([]rune(got)))
+	}
+
+	if _, longErr := room.ValidateChatMessage(exact500 + "い"); !errors.Is(longErr, room.ErrMessageTooLong) {
+		t.Fatalf("expected ErrMessageTooLong, got %v", longErr)
+	}
+
+	cleaned, err := room.ValidateChatMessage("hello\x00\r\nworld")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if cleaned != "hello\nworld" {
+		t.Fatalf("expected control chars stripped and CRLF normalized, got %q", cleaned)
+	}
+}

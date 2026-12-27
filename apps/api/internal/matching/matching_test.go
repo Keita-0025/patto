@@ -71,3 +71,48 @@ func TestQueueValidationAndDuplicate(t *testing.T) {
 		t.Fatal("expected second remove to return false")
 	}
 }
+
+func TestNormalizeNicknameAndEligiblePair(t *testing.T) {
+	if got := matching.NormalizeNickname("  \t\n "); got != matching.DefaultNickname {
+		t.Fatalf("expected default nickname, got %q", got)
+	}
+	if got := matching.NormalizeNickname("  パット\x00太郎  "); got != "パット太郎" {
+		t.Fatalf("unexpected cleaned nickname: %q", got)
+	}
+	longName := "あいうえおかきくけこさしすせそたちつてとなにぬねのはひふへほ"
+	if got := matching.NormalizeNickname(longName); len([]rune(got)) != matching.MaxNicknameRunes {
+		t.Fatalf("expected truncated rune count %d, got %d (%q)", matching.MaxNicknameRunes, len([]rune(got)), got)
+	}
+
+	q := matching.NewQueue()
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	if err := q.EnqueueWithNickname("user-a", "アリス", base); err != nil {
+		t.Fatalf("enqueue a: %v", err)
+	}
+	if err := q.EnqueueWithNickname("user-b", "ボブ", base.Add(time.Second)); err != nil {
+		t.Fatalf("enqueue b: %v", err)
+	}
+	if err := q.EnqueueWithNickname("user-c", "", base.Add(2*time.Second)); err != nil {
+		t.Fatalf("enqueue c: %v", err)
+	}
+
+	canPair := func(a, b matching.UserID) bool {
+		return (a != "user-a" || b != "user-b") && (a != "user-b" || b != "user-a")
+	}
+	res, matched, err := q.DequeueEligiblePair("room-1", base.Add(3*time.Second), canPair)
+	if err != nil {
+		t.Fatalf("dequeue eligible pair: %v", err)
+	}
+	if !matched {
+		t.Fatal("expected user-a and user-c to match")
+	}
+	if res.UserA != "user-a" || res.UserB != "user-c" {
+		t.Fatalf("unexpected pair: %+v", res)
+	}
+	if res.UserANickname != "アリス" || res.UserBNickname != matching.DefaultNickname {
+		t.Fatalf("unexpected nicknames: %+v", res)
+	}
+	if !q.Contains("user-b") || q.Len() != 1 {
+		t.Fatalf("expected user-b to remain queued alone, len=%d", q.Len())
+	}
+}

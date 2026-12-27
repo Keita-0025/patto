@@ -82,3 +82,29 @@ func TestBanExpiryAndCanInteract(t *testing.T) {
 		t.Fatal("same user must not interact with self")
 	}
 }
+
+func TestNewReport(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+
+	if _, err := safety.NewReport("user-a", "user-a", "room-1", "spam", now); !errors.Is(err, safety.ErrSelfReport) {
+		t.Fatalf("expected ErrSelfReport, got %v", err)
+	}
+	if _, err := safety.NewReport("user-a", "user-b", "room-1", "   ", now); !errors.Is(err, safety.ErrEmptyReportReason) {
+		t.Fatalf("expected ErrEmptyReportReason, got %v", err)
+	}
+	tooLong := ""
+	for range safety.MaxReportReasonRunes + 1 {
+		tooLong += "あ"
+	}
+	if _, err := safety.NewReport("user-a", "user-b", "room-1", tooLong, now); !errors.Is(err, safety.ErrReportReasonTooLong) {
+		t.Fatalf("expected ErrReportReasonTooLong, got %v", err)
+	}
+
+	rec, err := safety.NewReport("user-a", "user-b", "room-1", " 迷惑行為\x00 ", now)
+	if err != nil {
+		t.Fatalf("new report: %v", err)
+	}
+	if rec.Reason != "迷惑行為" || rec.RoomID != "room-1" {
+		t.Fatalf("unexpected report record: %+v", rec)
+	}
+}
