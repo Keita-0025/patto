@@ -64,6 +64,22 @@ jobs:
       - name: Verify Web
         run: make verify-web
 
+  ci-scripts:
+    name: CI Scripts
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+
+      - name: Verify CI scripts
+        run: make verify-ci-scripts
+
   gitleaks:
     name: Gitleaks
     runs-on: ubuntu-latest
@@ -112,6 +128,7 @@ jobs:
     needs:
       - go
       - web
+      - ci-scripts
       - gitleaks
       - actionlint
     if: always()
@@ -120,11 +137,12 @@ jobs:
         env:
           GO_RESULT: ${{ needs.go.result }}
           WEB_RESULT: ${{ needs.web.result }}
+          CI_SCRIPTS_RESULT: ${{ needs.ci-scripts.result }}
           GITLEAKS_RESULT: ${{ needs.gitleaks.result }}
           ACTIONLINT_RESULT: ${{ needs.actionlint.result }}
         run: |
           set -euo pipefail
-          for pair in "go:${GO_RESULT}" "web:${WEB_RESULT}" "gitleaks:${GITLEAKS_RESULT}" "actionlint:${ACTIONLINT_RESULT}"; do
+          for pair in "go:${GO_RESULT}" "web:${WEB_RESULT}" "ci-scripts:${CI_SCRIPTS_RESULT}" "gitleaks:${GITLEAKS_RESULT}" "actionlint:${ACTIONLINT_RESULT}"; do
             job="${pair%%:*}"
             res="${pair#*:}"
             echo "${job}: ${res}"
