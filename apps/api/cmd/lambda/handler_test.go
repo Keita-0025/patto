@@ -1,12 +1,15 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -1682,4 +1685,214 @@ func (m *conditionalMockDDB) DeleteItem(ctx context.Context, in *dynamodb.Delete
 
 func (m *conditionalMockDDB) TransactWriteItems(ctx context.Context, in *dynamodb.TransactWriteItemsInput, _ ...func(*dynamodb.Options)) (*dynamodb.TransactWriteItemsOutput, error) {
 	return m.txFn(ctx, in)
+}
+
+func TestSaveCallSessionEscapesProvisioningReservedKeyword(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	unaliasedProvisioningRE := regexp.MustCompile(`(?i)(^|[^#:a-z0-9_])provisioning([^a-z0-9_]|$)`)
+
+	sess0 := call.NewSession()
+	sess1, err := sess0.Request(testUUIDAlice, testUUIDBob)
+	if err != nil {
+		t.Fatalf("Request: %v", err)
+	}
+	sess2, err := sess1.BeginAccept(testUUIDBob)
+	if err != nil {
+		t.Fatalf("BeginAccept: %v", err)
+	}
+	sess3, err := sess2.CompleteAccept(sess2.CallID)
+	if err != nil {
+		t.Fatalf("CompleteAccept: %v", err)
+	}
+
+	tests := []struct {
+		name            string
+		expected        call.Session
+		next            call.Session
+		wantInitialCond bool
+	}{
+		{
+			name:            "initial create (expected.CallID == 0)",
+			expected:        sess0,
+			next:            sess1,
+			wantInitialCond: true,
+		},
+		{
+			name:            "update existing session (provisioning=false)",
+			expected:        sess1,
+			next:            sess2,
+			wantInitialCond: false,
+		},
+		{
+			name:            "update provisioning session (provisioning=true)",
+			expected:        sess2,
+			next:            sess3,
+			wantInitialCond: false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var captured *dynamodb.PutItemInput
+			mockAPI := &conditionalMockDDB{
+				putFn: func(_ context.Context, in *dynamodb.PutItemInput) (*dynamodb.PutItemOutput, error) {
+					captured = in
+					return &dynamodb.PutItemOutput{}, nil
+				},
+			}
+			baseStore, storeErr := ddb.NewStore(mockAPI, "patto-dev-main", ddb.WithClock(func() time.Time { return now }))
+			if storeErr != nil {
+				t.Fatalf("ddb.NewStore: %v", storeErr)
+			}
+			ls, lsErr := newDDBLambdaStore(baseStore, mockAPI, func() time.Time { return now })
+			if lsErr != nil {
+				t.Fatalf("newDDBLambdaStore: %v", lsErr)
+			}
+
+			if saveErr := ls.SaveCallSession(context.Background(), "room-1", tc.expected, tc.next); saveErr != nil {
+				t.Fatalf("SaveCallSession: %v", saveErr)
+			}
+			if captured == nil {
+				t.Fatal("expected PutItem to be called")
+			}
+
+			cond := aws.ToString(captured.ConditionExpression)
+			if got := captured.ExpressionAttributeNames["#provisioning"]; got != "provisioning" {
+				t.Fatalf("ExpressionAttributeNames[#provisioning] = %q, want %q", got, "provisioning")
+			}
+			if !strings.Contains(cond, "#provisioning = :expProv") {
+				t.Fatalf("ConditionExpression must use #provisioning = :expProv, got %q", cond)
+			}
+			if unaliasedProvisioningRE.MatchString(cond) {
+				t.Fatalf("ConditionExpression must not contain raw provisioning identifier, got %q", cond)
+			}
+			for nameKey := range captured.ExpressionAttributeNames {
+				if !strings.Contains(cond, nameKey) {
+					t.Fatalf("unused ExpressionAttributeNames key %q in ConditionExpression %q", nameKey, cond)
+				}
+			}
+			for valueKey := range captured.ExpressionAttributeValues {
+				if !strings.Contains(cond, valueKey) {
+					t.Fatalf("unused ExpressionAttributeValues key %q in ConditionExpression %q", valueKey, cond)
+				}
+			}
+			if tc.wantInitialCond {
+				if !strings.Contains(cond, "attribute_not_exists(PK)") {
+					t.Fatalf("expected initial create ConditionExpression, got %q", cond)
+				}
+			} else {
+				if strings.Contains(cond, "attribute_not_exists(PK)") || !strings.Contains(cond, "attribute_exists(PK)") {
+					t.Fatalf("expected update ConditionExpression, got %q", cond)
+				}
+			}
+		})
+	}
+}
+
+func TestSendDomainErrorLogsInternalError(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+
+	newHarnessWithLogger := func(t *testing.T, logBuf *bytes.Buffer) *testHarness {
+		t.Helper()
+		h := &testHarness{
+			t:         t,
+			now:       now,
+			notifier:  newStubEventNotifier(),
+			turn:      &stubTurnProvider{},
+			turnstile: &stubTurnstile{},
+		}
+		h.store = newStubLambdaStore(func() time.Time { return h.now })
+		logger := slog.New(slog.NewJSONHandler(logBuf, nil))
+		handler, err := NewHandler(HandlerConfig{
+			Store:     h.store,
+			Turn:      h.turn,
+			Turnstile: h.turnstile,
+			Notifier:  h.notifier,
+			Clock:     func() time.Time { return h.now },
+			Logger:    logger,
+			NewID: func() string {
+				n := h.idSeq.Add(1)
+				return fmt.Sprintf("00000000-0000-4000-8000-%012d", n)
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewHandler: %v", err)
+		}
+		h.handler = handler
+		return h
+	}
+
+	t.Run("default branch sends internal_error and logs error details", func(t *testing.T) {
+		var logBuf bytes.Buffer
+		h := newHarnessWithLogger(t, &logBuf)
+		connA, _, roomID := h.connectAndMatchPair("")
+		h.notifier.reset()
+		logBuf.Reset()
+
+		boom := errors.New("ValidationException: Invalid ConditionExpression: reserved keyword: provisioning")
+		h.store.onSaveCall = func(_ string, _ call.Session, _ call.Session) error {
+			return boom
+		}
+
+		h.wsDefault(connA, eventCallRequest, roomActionPayload{RoomID: roomID})
+
+		evs := h.notifier.eventsFor(connA)
+		if len(evs) != 1 || evs[0].EventType != eventError {
+			t.Fatalf("expected single error event for conn-a, got %+v", evs)
+		}
+		var errPayload errorPayload
+		if err := json.Unmarshal(evs[0].Payload, &errPayload); err != nil {
+			t.Fatalf("unmarshal error payload: %v", err)
+		}
+		if errPayload.Code != "internal_error" || errPayload.Message != "処理に失敗しました" {
+			t.Fatalf("unexpected error payload: %+v", errPayload)
+		}
+
+		rawLog := strings.TrimSpace(logBuf.String())
+		if rawLog == "" {
+			t.Fatal("expected internal error to be logged, but log output was empty")
+		}
+		var entry map[string]any
+		if err := json.Unmarshal([]byte(rawLog), &entry); err != nil {
+			t.Fatalf("unmarshal log json (%q): %v", rawLog, err)
+		}
+		if entry["level"] != "ERROR" {
+			t.Fatalf("log level = %v, want ERROR", entry["level"])
+		}
+		if entry["msg"] != "ws handler internal error" {
+			t.Fatalf("log msg = %v, want %q", entry["msg"], "ws handler internal error")
+		}
+		if gotErr, _ := entry["error"].(string); !strings.Contains(gotErr, boom.Error()) {
+			t.Fatalf("log error = %q, want substring %q", gotErr, boom.Error())
+		}
+	})
+
+	t.Run("known domain error does not log internal error", func(t *testing.T) {
+		var logBuf bytes.Buffer
+		h := newHarnessWithLogger(t, &logBuf)
+		connA, _, roomID := h.connectAndMatchPair("")
+		h.notifier.reset()
+		logBuf.Reset()
+
+		h.store.onSaveCall = func(_ string, _ call.Session, _ call.Session) error {
+			return ErrCallStateConflict
+		}
+
+		h.wsDefault(connA, eventCallRequest, roomActionPayload{RoomID: roomID})
+
+		evs := h.notifier.eventsFor(connA)
+		if len(evs) != 1 || evs[0].EventType != eventError {
+			t.Fatalf("expected single error event for conn-a, got %+v", evs)
+		}
+		var errPayload errorPayload
+		if err := json.Unmarshal(evs[0].Payload, &errPayload); err != nil {
+			t.Fatalf("unmarshal error payload: %v", err)
+		}
+		if errPayload.Code != "invalid_call_state" {
+			t.Fatalf("error code = %q, want invalid_call_state", errPayload.Code)
+		}
+		if strings.TrimSpace(logBuf.String()) != "" {
+			t.Fatalf("expected no error log for known domain error, got %q", logBuf.String())
+		}
+	})
 }

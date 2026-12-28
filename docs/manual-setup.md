@@ -100,7 +100,7 @@
         "dynamodb:DeleteItem",
         "dynamodb:Query",
         "dynamodb:BatchWriteItem",
-        "dynamodb:TransactWriteItems"
+        "dynamodb:ConditionCheckItem"
       ],
       "Resource": [
         "arn:aws:dynamodb:ap-northeast-1:<ACCOUNT_ID>:table/patto-dev-main",
