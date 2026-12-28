@@ -819,3 +819,115 @@ func TestBlockAndReportOperations(t *testing.T) {
 		t.Fatalf("unexpected ListReports: %+v err=%v", reports, err)
 	}
 }
+
+func TestListOperationsPaginationLimitExceeded(t *testing.T) {
+	baseNow := time.Date(2026, 5, 1, 15, 0, 0, 0, time.UTC)
+	ts := baseNow.Format("2006-01-02T15:04:05.000000000Z")
+	validTTL := strconv.FormatInt(baseNow.Add(5*time.Minute).Unix(), 10)
+
+	newPagedMock := func(totalPages int, makeItem func(page int) map[string]types.AttributeValue) *mockDDB {
+		page := 0
+		return &mockDDB{
+			queryFn: func(_ context.Context, _ *dynamodb.QueryInput) (*dynamodb.QueryOutput, error) {
+				page++
+				out := &dynamodb.QueryOutput{
+					Items: []map[string]types.AttributeValue{makeItem(page)},
+				}
+				if page < totalPages {
+					out.LastEvaluatedKey = map[string]types.AttributeValue{
+						ddb.AttrPK: &types.AttributeValueMemberS{Value: "cursor"},
+						ddb.AttrSK: &types.AttributeValueMemberS{Value: strconv.Itoa(page)},
+					}
+				}
+				return out, nil
+			},
+		}
+	}
+
+	makeQueueItem := func(p int) map[string]types.AttributeValue {
+		return map[string]types.AttributeValue{
+			ddb.AttrPK:     &types.AttributeValueMemberS{Value: ddb.QueueRandomPK},
+			ddb.AttrSK:     &types.AttributeValueMemberS{Value: ts + "#conn-" + strconv.Itoa(p)},
+			"connectionId": &types.AttributeValueMemberS{Value: "conn-" + strconv.Itoa(p)},
+			"userId":       &types.AttributeValueMemberS{Value: "user-" + strconv.Itoa(p)},
+			"nickname":     &types.AttributeValueMemberS{Value: "nick"},
+			"joinedAt":     &types.AttributeValueMemberS{Value: ts},
+			ddb.AttrTTL:    &types.AttributeValueMemberN{Value: validTTL},
+		}
+	}
+	makeBlockItem := func(p int) map[string]types.AttributeValue {
+		return map[string]types.AttributeValue{
+			ddb.AttrPK:  &types.AttributeValueMemberS{Value: ddb.UserPK("user-a")},
+			ddb.AttrSK:  &types.AttributeValueMemberS{Value: ddb.BlockSK("target-" + strconv.Itoa(p))},
+			"blockerId": &types.AttributeValueMemberS{Value: "user-a"},
+			"blockedId": &types.AttributeValueMemberS{Value: "target-" + strconv.Itoa(p)},
+			"createdAt": &types.AttributeValueMemberS{Value: ts},
+		}
+	}
+	makeReportItem := func(p int) map[string]types.AttributeValue {
+		return map[string]types.AttributeValue{
+			ddb.AttrPK:   &types.AttributeValueMemberS{Value: ddb.ReportPK("user-b")},
+			ddb.AttrSK:   &types.AttributeValueMemberS{Value: ts + "#rep-" + strconv.Itoa(p)},
+			"reporterId": &types.AttributeValueMemberS{Value: "rep-" + strconv.Itoa(p)},
+			"targetId":   &types.AttributeValueMemberS{Value: "user-b"},
+			"roomId":     &types.AttributeValueMemberS{Value: "room-1"},
+			"reason":     &types.AttributeValueMemberS{Value: "spam"},
+			"createdAt":  &types.AttributeValueMemberS{Value: ts},
+		}
+	}
+
+	t.Run("101 pages returns ErrPaginationLimitExceeded across all list methods", func(t *testing.T) {
+		qStore, err := ddb.NewStore(newPagedMock(101, makeQueueItem), "patto-dev-main", ddb.WithClock(func() time.Time { return baseNow }))
+		if err != nil {
+			t.Fatalf("NewStore: %v", err)
+		}
+		if entries, qErr := qStore.ListRandomQueue(context.Background(), 0); !errors.Is(qErr, ddb.ErrPaginationLimitExceeded) || entries != nil {
+			t.Fatalf("ListRandomQueue got entries=%d err=%v, want nil and ErrPaginationLimitExceeded", len(entries), qErr)
+		}
+
+		bStore, err := ddb.NewStore(newPagedMock(101, makeBlockItem), "patto-dev-main", ddb.WithClock(func() time.Time { return baseNow }))
+		if err != nil {
+			t.Fatalf("NewStore: %v", err)
+		}
+		if blocks, bErr := bStore.ListBlocks(context.Background(), "user-a"); !errors.Is(bErr, ddb.ErrPaginationLimitExceeded) || blocks != nil {
+			t.Fatalf("ListBlocks got blocks=%d err=%v, want nil and ErrPaginationLimitExceeded", len(blocks), bErr)
+		}
+
+		rStore, err := ddb.NewStore(newPagedMock(101, makeReportItem), "patto-dev-main", ddb.WithClock(func() time.Time { return baseNow }))
+		if err != nil {
+			t.Fatalf("NewStore: %v", err)
+		}
+		if reports, rErr := rStore.ListReports(context.Background(), "user-b", 0); !errors.Is(rErr, ddb.ErrPaginationLimitExceeded) || reports != nil {
+			t.Fatalf("ListReports got reports=%d err=%v, want nil and ErrPaginationLimitExceeded", len(reports), rErr)
+		}
+	})
+
+	t.Run("100 complete pages or reaching limit on page 100 succeeds", func(t *testing.T) {
+		qStore, err := ddb.NewStore(newPagedMock(100, makeQueueItem), "patto-dev-main", ddb.WithClock(func() time.Time { return baseNow }))
+		if err != nil {
+			t.Fatalf("NewStore: %v", err)
+		}
+		entries, err := qStore.ListRandomQueue(context.Background(), 0)
+		if err != nil || len(entries) != 100 {
+			t.Fatalf("expected 100 entries on complete 100 pages, got len=%d err=%v", len(entries), err)
+		}
+
+		qLimitStore, err := ddb.NewStore(newPagedMock(101, makeQueueItem), "patto-dev-main", ddb.WithClock(func() time.Time { return baseNow }))
+		if err != nil {
+			t.Fatalf("NewStore: %v", err)
+		}
+		limited, err := qLimitStore.ListRandomQueue(context.Background(), 100)
+		if err != nil || len(limited) != 100 {
+			t.Fatalf("expected 100 entries when limit reached on page 100, got len=%d err=%v", len(limited), err)
+		}
+
+		rLimitStore, err := ddb.NewStore(newPagedMock(101, makeReportItem), "patto-dev-main", ddb.WithClock(func() time.Time { return baseNow }))
+		if err != nil {
+			t.Fatalf("NewStore: %v", err)
+		}
+		limitedReports, err := rLimitStore.ListReports(context.Background(), "user-b", 100)
+		if err != nil || len(limitedReports) != 100 {
+			t.Fatalf("expected 100 reports when limit reached on page 100, got len=%d err=%v", len(limitedReports), err)
+		}
+	})
+}

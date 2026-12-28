@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -510,9 +511,13 @@ func TestIssueCredentialsRateLimiterHookAndInvalidResponses(t *testing.T) {
 
 func TestIssueCredentialsTimeoutAndSubjectValidation(t *testing.T) {
 	unblock := make(chan struct{})
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		<-unblock
-		w.WriteHeader(http.StatusOK)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-unblock:
+			w.WriteHeader(http.StatusOK)
+		}
 	}))
 	defer func() {
 		close(unblock)
@@ -524,7 +529,7 @@ func TestIssueCredentialsTimeoutAndSubjectValidation(t *testing.T) {
 		KeyID:    "key-to",
 		APIToken: turn.NewSecretString(rawSecret),
 		BaseURL:  srv.URL,
-		Timeout:  50 * time.Millisecond,
+		Timeout:  15 * time.Millisecond,
 	})
 	if err != nil {
 		t.Fatalf("NewClient: %v", err)
@@ -543,6 +548,13 @@ func TestIssueCredentialsTimeoutAndSubjectValidation(t *testing.T) {
 	_, err = client.IssueCredentials(context.Background(), "room-1", "user-1")
 	if err == nil {
 		t.Fatal("expected timeout error")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded, got %v", err)
+	}
+	var netErr net.Error
+	if !errors.As(err, &netErr) || !netErr.Timeout() {
+		t.Fatalf("expected net.Error with Timeout()=true, got %v", err)
 	}
 	if strings.Contains(err.Error(), rawSecret) {
 		t.Fatalf("timeout error leaked secret: %q", err.Error())

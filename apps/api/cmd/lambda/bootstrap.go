@@ -102,6 +102,9 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		if err != nil {
 			return Config{}, fmt.Errorf("%w: %s must be an integer", ErrInvalidConfig, EnvTurnHTTPTimeoutMS)
 		}
+		if ms < 1 || ms > int(maxTurnHTTPTimeout/time.Millisecond) {
+			return Config{}, fmt.Errorf("%w: %s must be between 1ms and %s", ErrInvalidConfig, EnvTurnHTTPTimeoutMS, maxTurnHTTPTimeout)
+		}
 		cfg.TurnHTTPTimeout = time.Duration(ms) * time.Millisecond
 	}
 

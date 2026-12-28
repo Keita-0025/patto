@@ -38,12 +38,13 @@ const (
 )
 
 var (
-	ErrInvalidConfig     = errors.New("ddb: invalid config")
-	ErrInvalidInput      = errors.New("ddb: invalid input")
-	ErrNotFound          = errors.New("ddb: item not found")
-	ErrAlreadyExists     = errors.New("ddb: item already exists")
-	ErrMatchConflict     = errors.New("ddb: match transaction conflict")
-	ErrRoomAlreadyClosed = errors.New("ddb: room already closed or missing")
+	ErrInvalidConfig           = errors.New("ddb: invalid config")
+	ErrInvalidInput            = errors.New("ddb: invalid input")
+	ErrNotFound                = errors.New("ddb: item not found")
+	ErrAlreadyExists           = errors.New("ddb: item already exists")
+	ErrMatchConflict           = errors.New("ddb: match transaction conflict")
+	ErrRoomAlreadyClosed       = errors.New("ddb: room already closed or missing")
+	ErrPaginationLimitExceeded = errors.New("ddb: pagination page limit exceeded")
 )
 
 type API interface {
@@ -440,12 +441,12 @@ func (s *Store) ListRandomQueue(ctx context.Context, limit int32) ([]QueueEntry,
 		}
 
 		if len(out.LastEvaluatedKey) == 0 {
-			break
+			return entries, nil
 		}
 		startKey = out.LastEvaluatedKey
 	}
 
-	return entries, nil
+	return nil, fmt.Errorf("ddb: list random queue: %w", ErrPaginationLimitExceeded)
 }
 
 func (s *Store) CommitMatch(ctx context.Context, in MatchCommitInput) (RoomRecord, error) {
@@ -934,11 +935,11 @@ func (s *Store) ListBlocks(ctx context.Context, blockerID string) ([]safety.Bloc
 		}
 
 		if len(out.LastEvaluatedKey) == 0 {
-			break
+			return blocks, nil
 		}
 		startKey = out.LastEvaluatedKey
 	}
-	return blocks, nil
+	return nil, fmt.Errorf("ddb: list blocks: %w", ErrPaginationLimitExceeded)
 }
 
 func (s *Store) PutReport(ctx context.Context, reporterID string, targetUserID string, roomID string, reason string) (safety.ReportRecord, error) {
@@ -1002,7 +1003,7 @@ func (s *Store) ListReports(ctx context.Context, targetUserID string, limit int3
 		}
 		if limit > 0 {
 			if len(reports) >= int(limit) {
-				break
+				return reports[:limit], nil
 			}
 			input.Limit = aws.Int32(limit)
 		}
@@ -1030,11 +1031,11 @@ func (s *Store) ListReports(ctx context.Context, targetUserID string, limit int3
 		}
 
 		if len(out.LastEvaluatedKey) == 0 {
-			break
+			return reports, nil
 		}
 		startKey = out.LastEvaluatedKey
 	}
-	return reports, nil
+	return nil, fmt.Errorf("ddb: list reports: %w", ErrPaginationLimitExceeded)
 }
 
 func (s *Store) validateReady() error {

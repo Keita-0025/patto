@@ -225,12 +225,62 @@ func TestLoadConfigValidation(t *testing.T) {
 				EnvTurnHTTPTimeoutMS: "60000",
 			},
 		},
+		{
+			name: "negative timeout rejected",
+			env: map[string]string{
+				EnvTableName:         "patto-dev-main",
+				EnvTurnKeyID:         "k1",
+				EnvSSMTurnParam:      "/patto/dev/turn-api-token",
+				EnvTurnHTTPTimeoutMS: "-1",
+			},
+		},
+		{
+			name: "positive duration overflow timeout rejected",
+			env: map[string]string{
+				EnvTableName:         "patto-dev-main",
+				EnvTurnKeyID:         "k1",
+				EnvSSMTurnParam:      "/patto/dev/turn-api-token",
+				EnvTurnHTTPTimeoutMS: "288230376151716744",
+			},
+		},
+		{
+			name: "negative duration overflow timeout rejected",
+			env: map[string]string{
+				EnvTableName:         "patto-dev-main",
+				EnvTurnKeyID:         "k1",
+				EnvSSMTurnParam:      "/patto/dev/turn-api-token",
+				EnvTurnHTTPTimeoutMS: "-288230376151706744",
+			},
+		},
 	}
 
 	for _, tc := range invalidCases {
 		t.Run(tc.name, func(t *testing.T) {
 			if _, err := LoadConfig(mapEnv(tc.env)); !errors.Is(err, ErrInvalidConfig) {
 				t.Fatalf("expected ErrInvalidConfig, got %v", err)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		raw  string
+		want time.Duration
+	}{
+		{"1", time.Millisecond},
+		{"30000", 30 * time.Second},
+	} {
+		t.Run("timeout boundary "+tc.raw+"ms accepted", func(t *testing.T) {
+			cfg, err := LoadConfig(mapEnv(map[string]string{
+				EnvTableName:         "patto-dev-main",
+				EnvTurnKeyID:         "k1",
+				EnvSSMTurnParam:      "/patto/dev/turn-api-token",
+				EnvTurnHTTPTimeoutMS: tc.raw,
+			}))
+			if err != nil {
+				t.Fatalf("LoadConfig(%s): %v", tc.raw, err)
+			}
+			if cfg.TurnHTTPTimeout != tc.want {
+				t.Fatalf("TurnHTTPTimeout = %s, want %s", cfg.TurnHTTPTimeout, tc.want)
 			}
 		})
 	}
