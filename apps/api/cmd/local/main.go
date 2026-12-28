@@ -19,6 +19,7 @@ func newHandlerWithHub(hub *Hub) http.Handler {
 		_, _ = w.Write([]byte(`{"status":"ok"}`))
 	})
 	mux.HandleFunc("GET /ws", hub.ServeWS)
+	mux.HandleFunc("/api/turn-credentials", hub.ServeTurnCredentials)
 	return mux
 }
 

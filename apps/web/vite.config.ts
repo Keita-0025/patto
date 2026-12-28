@@ -8,6 +8,9 @@ export default defineConfig(({ mode }) => {
 		plugins: [react()],
 		server: {
 			proxy: {
+				"/api": {
+					target: apiTarget,
+				},
 				"/ws": {
 					target: apiTarget,
 					ws: true,

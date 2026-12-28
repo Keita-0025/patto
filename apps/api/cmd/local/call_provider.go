@@ -36,13 +36,8 @@ func NewLocalCallProviderFromEnv() *LocalCallProvider {
 	}
 }
 
-func isTurnURL(raw string) bool {
-	lower := strings.ToLower(strings.TrimSpace(raw))
-	return strings.HasPrefix(lower, "turn:") || strings.HasPrefix(lower, "turns:")
-}
-
 func (p *LocalCallProvider) IssueCredentials(_ context.Context, _ string, userID string) (call.SessionCredentials, error) {
-	if !isTurnURL(p.turnURL) {
+	if err := call.ValidateTurnServerURL(p.turnURL); err != nil {
 		return call.SessionCredentials{}, errInvalidTurnURL
 	}
 	username := p.username
