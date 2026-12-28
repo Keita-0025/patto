@@ -57,7 +57,8 @@ type sessionReadyPayload struct {
 }
 
 type matchJoinPayload struct {
-	Nickname string `json:"nickname"`
+	Nickname       string `json:"nickname"`
+	TurnstileToken string `json:"turnstileToken,omitempty"`
 }
 
 type matchQueuedPayload struct {
