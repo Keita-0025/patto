@@ -6,7 +6,12 @@ export type Screen = "top" | "waiting" | "chat";
 export type CallPhase =
 	"idle" | "offering" | "ringing" | "connecting" | "active";
 
-export type ConnectionStatus = "connecting" | "open" | "closed";
+export type ConnectionStatus =
+	"connecting" | "open" | "reconnecting" | "disconnected" | "closed";
+
+export const MAX_AUTO_RECONNECT_ATTEMPTS = 5;
+
+const RECONNECT_BACKOFF_MS = [1500, 3000, 6000, 10000, 15000] as const;
 
 export interface Notice {
 	tone: "info" | "error" | "success";
@@ -26,6 +31,7 @@ export interface AppState {
 	callPhase: CallPhase;
 	callMuted: boolean;
 	callElapsedSeconds: number;
+	autoplayBlocked: boolean;
 	incomingFromNickname: string | null;
 	notice: Notice | null;
 	reportSent: boolean;
@@ -36,11 +42,28 @@ export type AppAction =
 	| { type: "ui.nickname"; nickname: string }
 	| { type: "ui.clear_notice" }
 	| { type: "ui.set_notice"; notice: Notice }
+	| { type: "ui.leave_room_local" }
 	| { type: "ui.call_connected" }
 	| { type: "ui.call_failed"; message: string }
 	| { type: "ui.call_toggle_mute" }
 	| { type: "ui.call_tick" }
+	| { type: "ui.autoplay_blocked"; blocked: boolean }
 	| { type: "server.event"; event: ServerEvent };
+
+const RECONNECTED_CHAT_NOTICE: Notice = {
+	tone: "info",
+	text: "サーバーに再接続しました。「次へ」で新しい相手を探せます。",
+};
+
+function resolveReconnectedNotice(state: AppState): Notice | null {
+	if (!state.wasDisconnected) {
+		return state.notice;
+	}
+	if (state.screen === "chat" && state.peerLeft) {
+		return RECONNECTED_CHAT_NOTICE;
+	}
+	return null;
+}
 
 export const initialAppState: AppState = {
 	screen: "top",
@@ -55,6 +78,7 @@ export const initialAppState: AppState = {
 	callPhase: "idle",
 	callMuted: false,
 	callElapsedSeconds: 0,
+	autoplayBlocked: false,
 	incomingFromNickname: null,
 	notice: null,
 	reportSent: false,
@@ -66,6 +90,7 @@ function resetCallFields(state: AppState): AppState {
 		callPhase: "idle",
 		callMuted: false,
 		callElapsedSeconds: 0,
+		autoplayBlocked: false,
 		incomingFromNickname: null,
 	};
 }
@@ -89,7 +114,7 @@ function handleServerEvent(state: AppState, event: ServerEvent): AppState {
 				userId: event.payload.userId,
 				connectionStatus: "open",
 				wasDisconnected: false,
-				notice: state.wasDisconnected ? null : state.notice,
+				notice: resolveReconnectedNotice(state),
 			};
 		case "match.queued":
 			return {
@@ -145,6 +170,7 @@ function handleServerEvent(state: AppState, event: ServerEvent): AppState {
 				callPhase: "offering",
 				callMuted: false,
 				callElapsedSeconds: 0,
+				autoplayBlocked: false,
 				notice: null,
 			};
 		}
@@ -176,6 +202,7 @@ function handleServerEvent(state: AppState, event: ServerEvent): AppState {
 				callPhase: "connecting",
 				callMuted: false,
 				callElapsedSeconds: 0,
+				autoplayBlocked: false,
 				incomingFromNickname: null,
 				notice: null,
 			};
@@ -253,6 +280,33 @@ function handleServerEvent(state: AppState, event: ServerEvent): AppState {
 export function appReducer(state: AppState, action: AppAction): AppState {
 	switch (action.type) {
 		case "ws.status": {
+			if (
+				action.status === "reconnecting" ||
+				action.status === "disconnected"
+			) {
+				if (state.screen === "waiting") {
+					return {
+						...resetRoomFields(state),
+						screen: "top",
+						connectionStatus: action.status,
+						wasDisconnected: true,
+						notice: null,
+					};
+				}
+				if (state.screen === "chat") {
+					return {
+						...resetCallFields(state),
+						peerLeft: true,
+						connectionStatus: action.status,
+						wasDisconnected: true,
+					};
+				}
+				return {
+					...resetCallFields(state),
+					connectionStatus: action.status,
+					wasDisconnected: true,
+				};
+			}
 			if (action.status === "closed") {
 				if (state.screen === "waiting") {
 					return {
@@ -293,7 +347,7 @@ export function appReducer(state: AppState, action: AppAction): AppState {
 					...state,
 					connectionStatus: "open",
 					wasDisconnected: false,
-					notice: state.wasDisconnected ? null : state.notice,
+					notice: resolveReconnectedNotice(state),
 				};
 			}
 			return {
@@ -307,6 +361,12 @@ export function appReducer(state: AppState, action: AppAction): AppState {
 			return { ...state, notice: null };
 		case "ui.set_notice":
 			return { ...state, notice: action.notice };
+		case "ui.leave_room_local":
+			return {
+				...resetRoomFields(state),
+				screen: "top",
+				notice: null,
+			};
 		case "ui.call_connected": {
 			if (state.callPhase === "active") {
 				return state;
@@ -339,9 +399,44 @@ export function appReducer(state: AppState, action: AppAction): AppState {
 				...state,
 				callElapsedSeconds: state.callElapsedSeconds + 1,
 			};
+		case "ui.autoplay_blocked": {
+			if (
+				action.blocked &&
+				state.callPhase !== "connecting" &&
+				state.callPhase !== "active"
+			) {
+				return state;
+			}
+			return { ...state, autoplayBlocked: action.blocked };
+		}
 		case "server.event":
 			return handleServerEvent(state, action.event);
 	}
+}
+
+export function isConnectionOffline(status: ConnectionStatus): boolean {
+	return status !== "open";
+}
+
+export function canSendChatMessage(state: AppState): boolean {
+	return (
+		state.screen === "chat" &&
+		state.roomId !== null &&
+		state.connectionStatus === "open" &&
+		!state.peerLeft
+	);
+}
+
+export function canRequestCall(state: AppState): boolean {
+	return canSendChatMessage(state) && state.callPhase === "idle";
+}
+
+export function computeReconnectDelayMs(attempt: number): number {
+	const index = Math.max(
+		0,
+		Math.min(Math.floor(attempt), RECONNECT_BACKOFF_MS.length - 1),
+	);
+	return RECONNECT_BACKOFF_MS[index] ?? 1500;
 }
 
 export function formatCallDuration(seconds: number): string {

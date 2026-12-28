@@ -1,5 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { appReducer, formatCallDuration, initialAppState } from "./appState";
+import {
+	appReducer,
+	canRequestCall,
+	canSendChatMessage,
+	computeReconnectDelayMs,
+	formatCallDuration,
+	initialAppState,
+} from "./appState";
 
 describe("appReducer", () => {
 	it("transitions through top -> waiting -> chat -> voice call -> top", () => {
@@ -208,5 +215,194 @@ describe("appReducer", () => {
 
 		state = appReducer(state, { type: "ws.status", status: "closed" });
 		expect(state.peerLeft).toBe(true);
+	});
+
+	it("preserves chat history across WS reconnecting -> disconnected -> open and guards offline sending", () => {
+		let state = appReducer(initialAppState, {
+			type: "server.event",
+			event: { type: "session.ready", payload: { userId: "u-9" } },
+		});
+		state = appReducer(state, {
+			type: "server.event",
+			event: {
+				type: "match.found",
+				payload: { roomId: "r-9", peerNickname: "ハナ", isCaller: true },
+			},
+		});
+		state = appReducer(state, {
+			type: "server.event",
+			event: {
+				type: "chat.message",
+				payload: {
+					roomId: "r-9",
+					messageId: "msg-1",
+					senderNickname: "ハナ",
+					text: "こんにちは！",
+					sentAt: "2026-01-01T00:00:00Z",
+					fromSelf: false,
+				},
+			},
+		});
+		expect(canSendChatMessage(state)).toBe(true);
+		expect(canRequestCall(state)).toBe(true);
+
+		state = appReducer(state, { type: "ws.status", status: "reconnecting" });
+		expect(state.screen).toBe("chat");
+		expect(state.connectionStatus).toBe("reconnecting");
+		expect(state.wasDisconnected).toBe(true);
+		expect(state.peerNickname).toBe("ハナ");
+		expect(state.messages).toHaveLength(1);
+		expect(state.messages[0]?.text).toBe("こんにちは！");
+		expect(canSendChatMessage(state)).toBe(false);
+		expect(canRequestCall(state)).toBe(false);
+
+		state = appReducer(state, { type: "ws.status", status: "disconnected" });
+		expect(state.screen).toBe("chat");
+		expect(state.connectionStatus).toBe("disconnected");
+		expect(state.messages).toHaveLength(1);
+		expect(canSendChatMessage(state)).toBe(false);
+		expect(canRequestCall(state)).toBe(false);
+
+		state = appReducer(state, { type: "ws.status", status: "open" });
+		expect(state.connectionStatus).toBe("open");
+		expect(state.wasDisconnected).toBe(false);
+		expect(state.messages).toHaveLength(1);
+		expect(state.notice).toEqual({
+			tone: "info",
+			text: "サーバーに再接続しました。「次へ」で新しい相手を探せます。",
+		});
+
+		state = appReducer(state, { type: "ui.leave_room_local" });
+		expect(state.screen).toBe("top");
+		expect(state.roomId).toBeNull();
+		expect(state.messages).toHaveLength(0);
+		expect(state.notice).toBeNull();
+	});
+
+	it("returns waiting screen to top on WS reconnecting without duplicating notices", () => {
+		let state = appReducer(initialAppState, {
+			type: "server.event",
+			event: { type: "match.queued", payload: { nickname: "アリス" } },
+		});
+		expect(state.screen).toBe("waiting");
+
+		state = appReducer(state, { type: "ws.status", status: "reconnecting" });
+		expect(state.screen).toBe("top");
+		expect(state.connectionStatus).toBe("reconnecting");
+		expect(state.notice).toBeNull();
+	});
+
+	it("clears autoplayBlocked on call end, call failure, peer leave, room leave, block, WS disconnect, and room transition", () => {
+		const enterActiveCallWithBlockedAudio = (roomId: string) => {
+			let s = appReducer(initialAppState, {
+				type: "server.event",
+				event: { type: "session.ready", payload: { userId: "u-20" } },
+			});
+			s = appReducer(s, {
+				type: "server.event",
+				event: {
+					type: "match.found",
+					payload: { roomId, peerNickname: "ケン", isCaller: false },
+				},
+			});
+			s = appReducer(s, { type: "ui.autoplay_blocked", blocked: true });
+			expect(s.autoplayBlocked).toBe(false);
+
+			s = appReducer(s, {
+				type: "server.event",
+				event: {
+					type: "call.incoming",
+					payload: { roomId, fromNickname: "ケン" },
+				},
+			});
+			s = appReducer(s, {
+				type: "server.event",
+				event: {
+					type: "call.ready",
+					payload: {
+						roomId,
+						iceServers: [{ urls: "turn:127.0.0.1:3478" }],
+						ttlSeconds: 300,
+						isCaller: false,
+					},
+				},
+			});
+			s = appReducer(s, { type: "ui.autoplay_blocked", blocked: true });
+			expect(s.autoplayBlocked).toBe(true);
+			s = appReducer(s, { type: "ui.call_connected" });
+			expect(s.autoplayBlocked).toBe(true);
+			return s;
+		};
+
+		const afterCallEnded = appReducer(enterActiveCallWithBlockedAudio("r-20"), {
+			type: "server.event",
+			event: {
+				type: "call.ended",
+				payload: { roomId: "r-20", reason: "ended" },
+			},
+		});
+		expect(afterCallEnded.autoplayBlocked).toBe(false);
+
+		const afterCallFailed = appReducer(
+			enterActiveCallWithBlockedAudio("r-21"),
+			{
+				type: "ui.call_failed",
+				message: "接続に失敗しました",
+			},
+		);
+		expect(afterCallFailed.autoplayBlocked).toBe(false);
+
+		const afterPeerLeft = appReducer(enterActiveCallWithBlockedAudio("r-22"), {
+			type: "server.event",
+			event: {
+				type: "peer.left",
+				payload: { roomId: "r-22", reason: "left" },
+			},
+		});
+		expect(afterPeerLeft.autoplayBlocked).toBe(false);
+
+		const afterRoomLeft = appReducer(enterActiveCallWithBlockedAudio("r-23"), {
+			type: "server.event",
+			event: { type: "room.left", payload: { roomId: "r-23" } },
+		});
+		expect(afterRoomLeft.autoplayBlocked).toBe(false);
+
+		const afterBlocked = appReducer(enterActiveCallWithBlockedAudio("r-24"), {
+			type: "server.event",
+			event: { type: "user.blocked", payload: { roomId: "r-24" } },
+		});
+		expect(afterBlocked.autoplayBlocked).toBe(false);
+
+		const afterNextMatch = appReducer(enterActiveCallWithBlockedAudio("r-25"), {
+			type: "server.event",
+			event: {
+				type: "match.found",
+				payload: { roomId: "r-26", peerNickname: "サクラ", isCaller: true },
+			},
+		});
+		expect(afterNextMatch.roomId).toBe("r-26");
+		expect(afterNextMatch.autoplayBlocked).toBe(false);
+
+		const afterReconnecting = appReducer(
+			enterActiveCallWithBlockedAudio("r-27"),
+			{ type: "ws.status", status: "reconnecting" },
+		);
+		expect(afterReconnecting.autoplayBlocked).toBe(false);
+
+		const afterDisconnected = appReducer(
+			enterActiveCallWithBlockedAudio("r-28"),
+			{ type: "ws.status", status: "disconnected" },
+		);
+		expect(afterDisconnected.autoplayBlocked).toBe(false);
+	});
+
+	it("computes bounded reconnect backoff delays", () => {
+		expect(computeReconnectDelayMs(0)).toBe(1500);
+		expect(computeReconnectDelayMs(1)).toBe(3000);
+		expect(computeReconnectDelayMs(2)).toBe(6000);
+		expect(computeReconnectDelayMs(3)).toBe(10000);
+		expect(computeReconnectDelayMs(4)).toBe(15000);
+		expect(computeReconnectDelayMs(10)).toBe(15000);
+		expect(computeReconnectDelayMs(-1)).toBe(1500);
 	});
 });

@@ -6,6 +6,7 @@ import {
 	isWithinCodePointLimit,
 	MAX_NICKNAME_LENGTH,
 } from "../domain/protocol";
+import { ConnectionBanner } from "./ConnectionBanner";
 
 interface TopScreenProps {
 	nickname: string;
@@ -13,6 +14,7 @@ interface TopScreenProps {
 	notice: Notice | null;
 	onNicknameChange: (value: string) => void;
 	onFindPartner: () => void;
+	onReconnect: () => void;
 }
 
 export function TopScreen({
@@ -21,6 +23,7 @@ export function TopScreen({
 	notice,
 	onNicknameChange,
 	onFindPartner,
+	onReconnect,
 }: TopScreenProps) {
 	const trimmedCount = countCodePoints(nickname.trim());
 	const nicknameTooLong = !isWithinCodePointLimit(
@@ -28,6 +31,13 @@ export function TopScreen({
 		MAX_NICKNAME_LENGTH,
 	);
 	const isReady = connectionStatus === "open";
+	const submitLabel = isReady
+		? "相手を探す"
+		: connectionStatus === "reconnecting"
+			? "サーバーへ再接続中…"
+			: connectionStatus === "disconnected" || connectionStatus === "closed"
+				? "サーバー未接続"
+				: "サーバーに接続中…";
 
 	const handleSubmit = (event: FormEvent) => {
 		event.preventDefault();
@@ -48,6 +58,11 @@ export function TopScreen({
 						登録なしで、ぱっと話せる匿名チャット＆音声通話
 					</p>
 				</header>
+
+				<ConnectionBanner
+					connectionStatus={connectionStatus}
+					onReconnect={onReconnect}
+				/>
 
 				{notice && (
 					<div
@@ -92,7 +107,7 @@ export function TopScreen({
 						className="patto-btn patto-btn-primary patto-btn-lg"
 						disabled={!isReady || nicknameTooLong}
 					>
-						{isReady ? "相手を探す" : "サーバーに接続中…"}
+						{submitLabel}
 					</button>
 				</form>
 
