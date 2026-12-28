@@ -1,6 +1,7 @@
 import {
 	type FormEvent,
 	type KeyboardEvent,
+	useCallback,
 	useEffect,
 	useRef,
 	useState,
@@ -9,6 +10,7 @@ import {
 	type CallPhase,
 	type ConnectionStatus,
 	formatCallDuration,
+	isConnectionOffline,
 	type Notice,
 } from "../domain/appState";
 import {
@@ -18,6 +20,56 @@ import {
 	MAX_CHAT_MESSAGE_LENGTH,
 	MAX_REPORT_REASON_LENGTH,
 } from "../domain/protocol";
+import { ConnectionBanner } from "./ConnectionBanner";
+
+export const AUTO_SCROLL_BOTTOM_THRESHOLD_PX = 80;
+
+export interface ScrollMetrics {
+	scrollTop: number;
+	clientHeight: number;
+	scrollHeight: number;
+}
+
+export interface ScrollFollowState {
+	stickToBottom: boolean;
+	programmaticScroll: boolean;
+	lastScrollTop: number;
+}
+
+export function isNearBottom(
+	metrics: ScrollMetrics,
+	thresholdPx = AUTO_SCROLL_BOTTOM_THRESHOLD_PX,
+): boolean {
+	const distanceFromBottom =
+		metrics.scrollHeight - (metrics.scrollTop + metrics.clientHeight);
+	return distanceFromBottom <= thresholdPx;
+}
+
+export function resolveNextScrollFollowState(
+	prev: ScrollFollowState,
+	metrics: ScrollMetrics,
+	thresholdPx = AUTO_SCROLL_BOTTOM_THRESHOLD_PX,
+): ScrollFollowState {
+	if (isNearBottom(metrics, thresholdPx)) {
+		return {
+			stickToBottom: true,
+			programmaticScroll: false,
+			lastScrollTop: metrics.scrollTop,
+		};
+	}
+	if (prev.programmaticScroll && metrics.scrollTop >= prev.lastScrollTop) {
+		return {
+			stickToBottom: prev.stickToBottom,
+			programmaticScroll: true,
+			lastScrollTop: metrics.scrollTop,
+		};
+	}
+	return {
+		stickToBottom: false,
+		programmaticScroll: false,
+		lastScrollTop: metrics.scrollTop,
+	};
+}
 
 interface ChatScreenProps {
 	connectionStatus: ConnectionStatus;
@@ -27,6 +79,7 @@ interface ChatScreenProps {
 	callPhase: CallPhase;
 	callMuted: boolean;
 	callElapsedSeconds: number;
+	autoplayBlocked: boolean;
 	incomingFromNickname: string | null;
 	notice: Notice | null;
 	reportSent: boolean;
@@ -36,6 +89,8 @@ interface ChatScreenProps {
 	onRejectCall: () => void;
 	onEndCall: () => void;
 	onToggleMute: () => void;
+	onResumeAudio: () => void;
+	onReconnect: () => void;
 	onNextPartner: () => void;
 	onLeaveRoom: () => void;
 	onBlockPeer: () => void;
@@ -67,6 +122,7 @@ export function ChatScreen({
 	callPhase,
 	callMuted,
 	callElapsedSeconds,
+	autoplayBlocked,
 	incomingFromNickname,
 	notice,
 	reportSent,
@@ -76,6 +132,8 @@ export function ChatScreen({
 	onRejectCall,
 	onEndCall,
 	onToggleMute,
+	onResumeAudio,
+	onReconnect,
 	onNextPartner,
 	onLeaveRoom,
 	onBlockPeer,
@@ -86,11 +144,20 @@ export function ChatScreen({
 	const [reportOpen, setReportOpen] = useState(false);
 	const [reportReason, setReportReason] = useState("");
 	const [blockConfirmOpen, setBlockConfirmOpen] = useState(false);
+	const [hasUnreadBelow, setHasUnreadBelow] = useState(false);
+	const messageListRef = useRef<HTMLDivElement | null>(null);
 	const listEndRef = useRef<HTMLDivElement | null>(null);
 	const menuRef = useRef<HTMLDivElement | null>(null);
+	const scrollFollowRef = useRef<ScrollFollowState>({
+		stickToBottom: true,
+		programmaticScroll: false,
+		lastScrollTop: 0,
+	});
 
-	const lastMessageId = messages.at(-1)?.messageId ?? null;
-	const disconnected = connectionStatus !== "open";
+	const lastMessage = messages.at(-1) ?? null;
+	const lastMessageId = lastMessage?.messageId ?? null;
+	const lastMessageFromSelf = lastMessage?.fromSelf ?? false;
+	const disconnected = isConnectionOffline(connectionStatus);
 	const cannotSend = peerLeft || disconnected;
 	const draftCount = countCodePoints(draft.trim());
 	const draftTooLong = !isWithinCodePointLimit(draft, MAX_CHAT_MESSAGE_LENGTH);
@@ -100,12 +167,72 @@ export function ChatScreen({
 		MAX_REPORT_REASON_LENGTH,
 	);
 
+	const scrollToBottom = useCallback((behavior: ScrollBehavior) => {
+		const list = messageListRef.current;
+		scrollFollowRef.current = {
+			stickToBottom: true,
+			programmaticScroll: behavior === "smooth",
+			lastScrollTop: list?.scrollTop ?? scrollFollowRef.current.lastScrollTop,
+		};
+		if (list) {
+			if (typeof list.scrollTo === "function") {
+				list.scrollTo({ top: list.scrollHeight, behavior });
+			} else {
+				list.scrollTop = list.scrollHeight;
+			}
+			return;
+		}
+		listEndRef.current?.scrollIntoView({ behavior });
+	}, []);
+
+	const handleMessageListScroll = () => {
+		const list = messageListRef.current;
+		if (!list) {
+			return;
+		}
+		const next = resolveNextScrollFollowState(scrollFollowRef.current, {
+			scrollTop: list.scrollTop,
+			clientHeight: list.clientHeight,
+			scrollHeight: list.scrollHeight,
+		});
+		scrollFollowRef.current = next;
+		if (next.stickToBottom && !next.programmaticScroll) {
+			setHasUnreadBelow(false);
+		}
+	};
+
+	const handleJumpToLatest = () => {
+		setHasUnreadBelow(false);
+		scrollToBottom("smooth");
+	};
+
 	useEffect(() => {
 		if (!lastMessageId) {
 			return;
 		}
-		listEndRef.current?.scrollIntoView({ behavior: "smooth" });
-	}, [lastMessageId]);
+		if (lastMessageFromSelf || scrollFollowRef.current.stickToBottom) {
+			setHasUnreadBelow(false);
+			scrollToBottom("smooth");
+		} else {
+			setHasUnreadBelow(true);
+		}
+	}, [lastMessageId, lastMessageFromSelf, scrollToBottom]);
+
+	useEffect(() => {
+		const viewport = window.visualViewport;
+		if (!viewport) {
+			return;
+		}
+		const handleViewportResize = () => {
+			if (scrollFollowRef.current.stickToBottom) {
+				scrollToBottom("auto");
+			}
+		};
+		viewport.addEventListener("resize", handleViewportResize);
+		return () => {
+			viewport.removeEventListener("resize", handleViewportResize);
+		};
+	}, [scrollToBottom]);
 
 	useEffect(() => {
 		if (!menuOpen) {
@@ -138,6 +265,11 @@ export function ChatScreen({
 		if (trimmed === "" || cannotSend || draftTooLong) {
 			return;
 		}
+		scrollFollowRef.current = {
+			...scrollFollowRef.current,
+			stickToBottom: true,
+		};
+		setHasUnreadBelow(false);
 		onSendMessage(trimmed);
 		setDraft("");
 	};
@@ -158,10 +290,18 @@ export function ChatScreen({
 		}
 	};
 
+	const handleInputFocus = () => {
+		if (scrollFollowRef.current.stickToBottom) {
+			window.requestAnimationFrame(() => {
+				scrollToBottom("auto");
+			});
+		}
+	};
+
 	const handleReportSubmit = (event: FormEvent) => {
 		event.preventDefault();
 		const trimmed = reportReason.trim();
-		if (trimmed === "" || reportTooLong) {
+		if (trimmed === "" || reportTooLong || cannotSend) {
 			return;
 		}
 		onReportPeer(trimmed);
@@ -175,6 +315,23 @@ export function ChatScreen({
 		callPhase === "active";
 
 	const callButtonDisabled = cannotSend || callPhase !== "idle";
+	const peerStatusLabel =
+		connectionStatus === "reconnecting"
+			? "再接続中"
+			: disconnected
+				? "オフライン"
+				: peerLeft
+					? "退出済み"
+					: "接続中";
+
+	const composerPlaceholder =
+		connectionStatus === "reconnecting"
+			? "再接続を待っています…"
+			: disconnected
+				? "オフラインのため送信できません"
+				: peerLeft
+					? "相手が退出したため送信できません"
+					: "メッセージを入力（Enter で送信）";
 
 	return (
 		<main className="patto-shell patto-shell-chat">
@@ -187,9 +344,7 @@ export function ChatScreen({
 						/>
 						<div className="patto-peer-text">
 							<h1 className="patto-peer-name">{peerNickname}</h1>
-							<span className="patto-peer-sub">
-								{disconnected ? "再接続中" : peerLeft ? "退出済み" : "接続中"}
-							</span>
+							<span className="patto-peer-sub">{peerStatusLabel}</span>
 						</div>
 					</div>
 
@@ -267,6 +422,12 @@ export function ChatScreen({
 					</div>
 				</header>
 
+				<ConnectionBanner
+					connectionStatus={connectionStatus}
+					onReconnect={onReconnect}
+					compact
+				/>
+
 				{inCallBar && (
 					<section className="patto-call-bar" aria-label="音声通話中ステータス">
 						<div className="patto-call-bar-info">
@@ -306,6 +467,25 @@ export function ChatScreen({
 					</section>
 				)}
 
+				{inCallBar && autoplayBlocked && (
+					<section
+						className="patto-autoplay-banner"
+						aria-label="音声再生の再開"
+						role="alert"
+					>
+						<p className="patto-autoplay-text">
+							ブラウザの設定により相手の音声が停止しています
+						</p>
+						<button
+							type="button"
+							className="patto-btn patto-btn-sm patto-btn-autoplay"
+							onClick={onResumeAudio}
+						>
+							音声再生をオンにする
+						</button>
+					</section>
+				)}
+
 				{callPhase === "ringing" && (
 					<section
 						className="patto-incoming-banner"
@@ -320,6 +500,7 @@ export function ChatScreen({
 							<button
 								type="button"
 								className="patto-btn patto-btn-sm patto-btn-primary"
+								disabled={cannotSend}
 								onClick={onAcceptCall}
 							>
 								承諾
@@ -327,6 +508,7 @@ export function ChatScreen({
 							<button
 								type="button"
 								className="patto-btn patto-btn-sm patto-btn-secondary"
+								disabled={cannotSend}
 								onClick={onRejectCall}
 							>
 								あとで
@@ -356,6 +538,7 @@ export function ChatScreen({
 							<button
 								type="button"
 								className="patto-btn patto-btn-sm patto-btn-danger"
+								disabled={cannotSend}
 								onClick={() => {
 									setBlockConfirmOpen(false);
 									onBlockPeer();
@@ -412,7 +595,9 @@ export function ChatScreen({
 								<button
 									type="submit"
 									className="patto-btn patto-btn-sm patto-btn-danger"
-									disabled={reportReason.trim() === "" || reportTooLong}
+									disabled={
+										cannotSend || reportReason.trim() === "" || reportTooLong
+									}
 								>
 									通報を送信
 								</button>
@@ -431,34 +616,54 @@ export function ChatScreen({
 					</form>
 				)}
 
-				<div className="patto-message-list" role="log" aria-live="polite">
-					{messages.length === 0 ? (
-						<p className="patto-empty-chat">
-							マッチしました！まずは一言あいさつしてみましょう。
-						</p>
-					) : (
-						messages.map((msg) => (
-							<div
-								key={msg.messageId}
-								className={`patto-msg-row ${msg.fromSelf ? "patto-msg-row-self" : "patto-msg-row-peer"}`}
-							>
+				<div className="patto-message-area">
+					<div
+						ref={messageListRef}
+						className="patto-message-list"
+						role="log"
+						aria-live="polite"
+						onScroll={handleMessageListScroll}
+					>
+						{messages.length === 0 ? (
+							<p className="patto-empty-chat">
+								マッチしました！まずは一言あいさつしてみましょう。
+							</p>
+						) : (
+							messages.map((msg) => (
 								<div
-									className={`patto-bubble ${msg.fromSelf ? "patto-bubble-self" : "patto-bubble-peer"}`}
+									key={msg.messageId}
+									className={`patto-msg-row ${msg.fromSelf ? "patto-msg-row-self" : "patto-msg-row-peer"}`}
 								>
-									{!msg.fromSelf && (
-										<span className="patto-msg-sender">
-											{msg.senderNickname}
-										</span>
-									)}
-									<p className="patto-msg-text">{msg.text}</p>
+									<div
+										className={`patto-bubble ${msg.fromSelf ? "patto-bubble-self" : "patto-bubble-peer"}`}
+									>
+										{!msg.fromSelf && (
+											<span className="patto-msg-sender">
+												{msg.senderNickname}
+											</span>
+										)}
+										<p className="patto-msg-text">{msg.text}</p>
+									</div>
+									<span className="patto-msg-time">
+										{formatSentTime(msg.sentAt)}
+									</span>
 								</div>
-								<span className="patto-msg-time">
-									{formatSentTime(msg.sentAt)}
-								</span>
-							</div>
-						))
+							))
+						)}
+						<div ref={listEndRef} />
+					</div>
+
+					{hasUnreadBelow && (
+						<div className="patto-scroll-latest-wrap">
+							<button
+								type="button"
+								className="patto-scroll-latest-btn"
+								onClick={handleJumpToLatest}
+							>
+								↓ 新しいメッセージ
+							</button>
+						</div>
 					)}
-					<div ref={listEndRef} />
 				</div>
 
 				<form className="patto-composer" onSubmit={handleFormSubmit}>
@@ -467,18 +672,14 @@ export function ChatScreen({
 							className="patto-composer-input"
 							aria-label="メッセージ入力"
 							aria-invalid={draftTooLong}
+							enterKeyHint="send"
 							rows={1}
 							disabled={cannotSend}
-							placeholder={
-								disconnected
-									? "再接続を待っています…"
-									: peerLeft
-										? "相手が退出したため送信できません"
-										: "メッセージを入力（Enter で送信）"
-							}
+							placeholder={composerPlaceholder}
 							value={draft}
 							onChange={(event) => setDraft(event.target.value)}
 							onKeyDown={handleInputKeyDown}
+							onFocus={handleInputFocus}
 						/>
 						{draftCount > 0 && (
 							<span

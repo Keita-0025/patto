@@ -2,12 +2,25 @@ import { useCallback, useEffect, useMemo, useReducer, useRef } from "react";
 import { ChatScreen } from "./components/ChatScreen";
 import { TopScreen } from "./components/TopScreen";
 import { WaitingScreen } from "./components/WaitingScreen";
-import { appReducer, initialAppState } from "./domain/appState";
+import {
+	type AppState,
+	appReducer,
+	type ConnectionStatus,
+	canRequestCall,
+	canSendChatMessage,
+	computeReconnectDelayMs,
+	initialAppState,
+	MAX_AUTO_RECONNECT_ATTEMPTS,
+} from "./domain/appState";
 import {
 	type ClientEvent,
 	parseServerEvent,
 	serializeClientEvent,
 } from "./domain/protocol";
+import {
+	createRemoteAudioSession,
+	type RemoteAudioSession,
+} from "./lib/audioSession";
 import {
 	type CallSessionController,
 	createCallSessionController,
@@ -25,7 +38,6 @@ import {
 import { createWsClient, type WsClient } from "./lib/wsClient";
 import { buildWsUrl, loadGuestUserId, saveGuestUserId } from "./lib/wsUrl";
 
-const RECONNECT_DELAY_MS = 1500;
 const TURNSTILE_ERROR_MESSAGE =
 	"ボット対策の確認が完了できませんでした。時間をおいて再度お試しください。";
 
@@ -101,6 +113,34 @@ export function dispatchMatchJoinWithTurnstile(
 		.catch(() => {});
 }
 
+export function dispatchChatSend(
+	state: AppState,
+	text: string,
+	sendEvent: (event: ClientEvent) => boolean,
+): boolean {
+	const trimmed = text.trim();
+	if (trimmed === "" || !canSendChatMessage(state) || !state.roomId) {
+		return false;
+	}
+	return sendEvent({
+		type: "chat.send",
+		payload: { roomId: state.roomId, text: trimmed },
+	});
+}
+
+export function dispatchCallRequest(
+	state: AppState,
+	sendEvent: (event: ClientEvent) => boolean,
+): boolean {
+	if (!canRequestCall(state) || !state.roomId) {
+		return false;
+	}
+	return sendEvent({
+		type: "call.request",
+		payload: { roomId: state.roomId },
+	});
+}
+
 export function App({
 	turnstileAdapter,
 	turnstileBoundary: injectedTurnstileBoundary,
@@ -109,16 +149,19 @@ export function App({
 
 	const wsRef = useRef<WsClient | null>(null);
 	const remoteAudioRef = useRef<HTMLAudioElement | null>(null);
+	const remoteAudioSessionRef = useRef<RemoteAudioSession | null>(null);
 	const controllerRef = useRef<CallSessionController | null>(null);
 	const joinAbortRef = useRef<AbortController | null>(null);
 	const joinEpochRef = useRef(0);
+	const reconnectActionRef = useRef<(() => void) | null>(null);
 
-	const sendEvent = useCallback((event: ClientEvent) => {
+	const sendEvent = useCallback((event: ClientEvent): boolean => {
 		const ws = wsRef.current;
 		if (ws?.readyState() !== 1) {
-			return;
+			return false;
 		}
 		ws.send(serializeClientEvent(event));
+		return true;
 	}, []);
 
 	const cancelPendingJoin = useCallback(() => {
@@ -145,6 +188,31 @@ export function App({
 		}
 	}, [turnstileBoundary, cancelPendingJoin]);
 
+	if (remoteAudioSessionRef.current === null) {
+		remoteAudioSessionRef.current = createRemoteAudioSession({
+			getAudioElement: () => remoteAudioRef.current,
+			onAutoplayBlockedChange: (blocked) =>
+				dispatch({ type: "ui.autoplay_blocked", blocked }),
+			onPlaybackError: (err) => {
+				if (
+					typeof err === "object" &&
+					err !== null &&
+					"name" in err &&
+					(err as { name?: unknown }).name === "AbortError"
+				) {
+					return;
+				}
+				dispatch({
+					type: "ui.set_notice",
+					notice: {
+						tone: "error",
+						text: "相手の音声を再生できませんでした。もう一度お試しください。",
+					},
+				});
+			},
+		});
+	}
+
 	if (controllerRef.current === null) {
 		const turnCredentialsClient = createTurnCredentialsClient({
 			apiBaseUrl: import.meta.env.VITE_API_BASE_URL,
@@ -160,12 +228,10 @@ export function App({
 			onCallConnected: () => dispatch({ type: "ui.call_connected" }),
 			onCallFailed: (message) => dispatch({ type: "ui.call_failed", message }),
 			onRemoteStream: (remoteStream) => {
-				if (!remoteAudioRef.current) {
-					return;
-				}
-				remoteAudioRef.current.srcObject = remoteStream;
 				if (remoteStream) {
-					void remoteAudioRef.current.play().catch(() => {});
+					void remoteAudioSessionRef.current?.attachStream(remoteStream);
+				} else {
+					remoteAudioSessionRef.current?.cleanup();
 				}
 			},
 		});
@@ -174,13 +240,32 @@ export function App({
 	useEffect(() => {
 		let disposed = false;
 		let reconnectTimer: number | null = null;
+		let reconnectAttempts = 0;
+		let currentStatus: ConnectionStatus = "connecting";
 		const controller = controllerRef.current;
+		const audioSession = remoteAudioSessionRef.current;
 
-		const connect = () => {
+		const clearReconnectTimer = () => {
+			if (reconnectTimer !== null) {
+				window.clearTimeout(reconnectTimer);
+				reconnectTimer = null;
+			}
+		};
+
+		const connect = (isReconnect: boolean) => {
 			if (disposed) {
 				return;
 			}
-			dispatch({ type: "ws.status", status: "connecting" });
+			clearReconnectTimer();
+			const previous = wsRef.current;
+			wsRef.current = null;
+			if (previous) {
+				previous.close(1000, "reconnect");
+			}
+
+			currentStatus = isReconnect ? "reconnecting" : "connecting";
+			dispatch({ type: "ws.status", status: currentStatus });
+
 			const url = buildWsUrl(
 				window.location,
 				loadGuestUserId(),
@@ -188,12 +273,15 @@ export function App({
 			);
 			const client = createWsClient(url, {
 				onOpen: () => {
-					if (!disposed) {
-						dispatch({ type: "ws.status", status: "open" });
+					if (disposed || wsRef.current !== client) {
+						return;
 					}
+					reconnectAttempts = 0;
+					currentStatus = "open";
+					dispatch({ type: "ws.status", status: "open" });
 				},
 				onMessage: (raw) => {
-					if (disposed) {
+					if (disposed || wsRef.current !== client) {
 						return;
 					}
 					const event = parseServerEvent(raw);
@@ -215,29 +303,61 @@ export function App({
 					void controller?.handleServerEvent(event);
 				},
 				onClose: () => {
-					if (disposed) {
+					if (disposed || wsRef.current !== client) {
 						return;
 					}
+					wsRef.current = null;
 					cancelPendingJoin();
 					controller?.beginRoomTransition();
-					dispatch({ type: "ws.status", status: "closed" });
-					reconnectTimer = window.setTimeout(connect, RECONNECT_DELAY_MS);
+					audioSession?.cleanup();
+
+					if (reconnectAttempts < MAX_AUTO_RECONNECT_ATTEMPTS) {
+						const delayMs = computeReconnectDelayMs(reconnectAttempts);
+						reconnectAttempts += 1;
+						currentStatus = "reconnecting";
+						dispatch({ type: "ws.status", status: "reconnecting" });
+						reconnectTimer = window.setTimeout(() => {
+							connect(true);
+						}, delayMs);
+					} else {
+						currentStatus = "disconnected";
+						dispatch({ type: "ws.status", status: "disconnected" });
+					}
 				},
 			});
 			wsRef.current = client;
 		};
 
-		connect();
+		const triggerManualReconnect = () => {
+			if (disposed) {
+				return;
+			}
+			reconnectAttempts = 0;
+			connect(true);
+		};
+
+		const handleOnline = () => {
+			if (disposed || currentStatus === "open") {
+				return;
+			}
+			triggerManualReconnect();
+		};
+
+		reconnectActionRef.current = triggerManualReconnect;
+		window.addEventListener("online", handleOnline);
+		connect(false);
 
 		return () => {
 			disposed = true;
-			if (reconnectTimer !== null) {
-				window.clearTimeout(reconnectTimer);
-			}
+			reconnectActionRef.current = null;
+			window.removeEventListener("online", handleOnline);
+			clearReconnectTimer();
 			cancelPendingJoin();
 			controller?.beginRoomTransition();
-			wsRef.current?.close(1000, "unmount");
+			audioSession?.cleanup();
+			const activeWs = wsRef.current;
 			wsRef.current = null;
+			activeWs?.close(1000, "unmount");
 		};
 	}, [cancelPendingJoin]);
 
@@ -296,28 +416,24 @@ export function App({
 		sendEvent({ type: "match.cancel", payload: {} });
 	};
 
+	const handleReconnect = () => {
+		reconnectActionRef.current?.();
+	};
+
+	const handleResumeAudio = () => {
+		void remoteAudioSessionRef.current?.resumePlayback();
+	};
+
 	const handleSendMessage = (text: string) => {
-		if (!state.roomId) {
-			return;
-		}
-		sendEvent({
-			type: "chat.send",
-			payload: { roomId: state.roomId, text },
-		});
+		dispatchChatSend(state, text, sendEvent);
 	};
 
 	const handleRequestCall = () => {
-		if (!state.roomId) {
-			return;
-		}
-		sendEvent({
-			type: "call.request",
-			payload: { roomId: state.roomId },
-		});
+		dispatchCallRequest(state, sendEvent);
 	};
 
 	const handleAcceptCall = () => {
-		if (!state.roomId) {
+		if (!state.roomId || state.connectionStatus !== "open") {
 			return;
 		}
 		sendEvent({
@@ -327,7 +443,7 @@ export function App({
 	};
 
 	const handleRejectCall = () => {
-		if (!state.roomId) {
+		if (!state.roomId || state.connectionStatus !== "open") {
 			return;
 		}
 		sendEvent({
@@ -338,6 +454,7 @@ export function App({
 
 	const handleEndCall = () => {
 		controllerRef.current?.cleanup();
+		remoteAudioSessionRef.current?.cleanup();
 		if (!state.roomId) {
 			return;
 		}
@@ -355,19 +472,24 @@ export function App({
 		const roomId = state.roomId ?? "";
 		cancelPendingJoin();
 		controllerRef.current?.beginRoomTransition();
-		sendEvent({
+		remoteAudioSessionRef.current?.cleanup();
+		const sent = sendEvent({
 			type: "room.leave",
 			payload: { roomId },
 		});
+		if (!sent) {
+			dispatch({ type: "ui.leave_room_local" });
+		}
 	};
 
 	const handleBlockPeer = () => {
 		const roomId = state.roomId;
-		if (!roomId) {
+		if (!roomId || state.connectionStatus !== "open") {
 			return;
 		}
 		cancelPendingJoin();
 		controllerRef.current?.beginRoomTransition();
+		remoteAudioSessionRef.current?.cleanup();
 		sendEvent({
 			type: "user.block",
 			payload: { roomId },
@@ -375,7 +497,7 @@ export function App({
 	};
 
 	const handleReportPeer = (reason: string) => {
-		if (!state.roomId) {
+		if (!state.roomId || state.connectionStatus !== "open") {
 			return;
 		}
 		sendEvent({
@@ -404,6 +526,7 @@ export function App({
 						dispatch({ type: "ui.nickname", nickname })
 					}
 					onFindPartner={handleFindPartner}
+					onReconnect={handleReconnect}
 				/>
 			)}
 
@@ -425,6 +548,7 @@ export function App({
 					callPhase={state.callPhase}
 					callMuted={state.callMuted}
 					callElapsedSeconds={state.callElapsedSeconds}
+					autoplayBlocked={state.autoplayBlocked}
 					incomingFromNickname={state.incomingFromNickname}
 					notice={state.notice}
 					reportSent={state.reportSent}
@@ -434,6 +558,8 @@ export function App({
 					onRejectCall={handleRejectCall}
 					onEndCall={handleEndCall}
 					onToggleMute={() => dispatch({ type: "ui.call_toggle_mute" })}
+					onResumeAudio={handleResumeAudio}
+					onReconnect={handleReconnect}
 					onNextPartner={handleNextPartner}
 					onLeaveRoom={handleLeaveRoom}
 					onBlockPeer={handleBlockPeer}
