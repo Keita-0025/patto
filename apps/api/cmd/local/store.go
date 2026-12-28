@@ -105,6 +105,30 @@ func (s *InMemoryStore) Reports() []safety.ReportRecord {
 	return out
 }
 
+func (s *InMemoryStore) Now() time.Time {
+	s.mu.Lock()
+	fn := s.nowFn
+	s.mu.Unlock()
+	if fn == nil {
+		return time.Now()
+	}
+	return fn()
+}
+
+func (s *InMemoryStore) AuthorizeTurnCredentials(userID string, roomID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	ar, _, err := s.activeRoomForUserLocked(userID, roomID)
+	if err != nil {
+		return err
+	}
+	if !ar.callSession.CanRelaySignaling() {
+		return errCallNotActive
+	}
+	return nil
+}
+
 func (s *InMemoryStore) RegisterConn(userID string, connID uint64, onSwap func(), emit emitFunc) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

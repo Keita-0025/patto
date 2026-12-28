@@ -29,10 +29,13 @@ const (
 )
 
 type clientConn struct {
-	id     uint64
-	userID string
-	ws     *websocket.Conn
-	sendCh chan []byte
+	id       uint64
+	userID   string
+	remoteIP string
+	ws       *websocket.Conn
+	sendCh   chan []byte
+	ctx      context.Context
+	cancel   context.CancelFunc
 
 	mu     sync.Mutex
 	closed bool
@@ -59,6 +62,9 @@ func (c *clientConn) close() {
 		return
 	}
 	c.closed = true
+	if c.cancel != nil {
+		c.cancel()
+	}
 	close(c.sendCh)
 }
 
@@ -72,22 +78,65 @@ type Hub struct {
 	callProvider call.Provider
 	upgrader     websocket.Upgrader
 
-	mu         sync.RWMutex
-	conns      map[string]*clientConn
-	nextConnID atomic.Uint64
+	turnRateMu      sync.Mutex
+	turnUserLimiter *safety.RateLimiter
+	turnRoomLimiter *safety.RateLimiter
+
+	mu                sync.RWMutex
+	conns             map[string]*clientConn
+	turnstileVerifier TurnstileVerifier
+	nextConnID        atomic.Uint64
 }
 
 func NewHub(store *InMemoryStore, provider call.Provider) *Hub {
 	return &Hub{
-		store:        store,
-		callProvider: provider,
-		conns:        make(map[string]*clientConn),
+		store:             store,
+		callProvider:      provider,
+		turnUserLimiter:   safety.NewRateLimiter(defaultTurnUserRateLimit, defaultTurnRateWindow),
+		turnRoomLimiter:   safety.NewRateLimiter(defaultTurnRoomRateLimit, defaultTurnRateWindow),
+		conns:             make(map[string]*clientConn),
+		turnstileVerifier: NewNoopTurnstileVerifier(),
 		upgrader: websocket.Upgrader{
 			ReadBufferSize:  4096,
 			WriteBufferSize: 4096,
 			CheckOrigin:     isAllowedOrigin,
 		},
 	}
+}
+
+func (h *Hub) SetTurnstileVerifier(v TurnstileVerifier) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if v == nil {
+		h.turnstileVerifier = NewNoopTurnstileVerifier()
+		return
+	}
+	h.turnstileVerifier = v
+}
+
+func (h *Hub) getTurnstileVerifier() TurnstileVerifier {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.turnstileVerifier
+}
+
+func (h *Hub) SetCallProvider(p call.Provider) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.callProvider = p
+}
+
+func (h *Hub) getCallProvider() call.Provider {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.callProvider
+}
+
+func (h *Hub) SetTurnRateLimiters(userLimiter, roomLimiter *safety.RateLimiter) {
+	h.turnRateMu.Lock()
+	defer h.turnRateMu.Unlock()
+	h.turnUserLimiter = userLimiter
+	h.turnRoomLimiter = roomLimiter
 }
 
 func extractRequestHost(rawHost string) string {
@@ -99,7 +148,14 @@ func extractRequestHost(rawHost string) string {
 }
 
 func isAllowedOrigin(r *http.Request) bool {
-	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	origins := r.Header.Values("Origin")
+	if len(origins) == 0 {
+		return true
+	}
+	if len(origins) > 1 {
+		return false
+	}
+	origin := strings.TrimSpace(origins[0])
 	if origin == "" {
 		return true
 	}
@@ -111,7 +167,7 @@ func isAllowedOrigin(r *http.Request) bool {
 	if scheme != "http" && scheme != "https" {
 		return false
 	}
-	if parsed.User != nil || parsed.Path != "" || parsed.RawQuery != "" || parsed.Fragment != "" {
+	if parsed.User != nil || parsed.Path != "" || parsed.RawQuery != "" || parsed.ForceQuery || parsed.Fragment != "" {
 		return false
 	}
 	host := strings.ToLower(parsed.Hostname())
@@ -132,11 +188,15 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 	}
 
 	userID := resolveGuestUserID(r.URL.Query().Get("userId"))
+	connCtx, connCancel := context.WithCancel(context.Background())
 	conn := &clientConn{
-		id:     h.nextConnID.Add(1),
-		userID: userID,
-		ws:     ws,
-		sendCh: make(chan []byte, wsSendQueueSize),
+		id:       h.nextConnID.Add(1),
+		userID:   userID,
+		remoteIP: extractClientIP(r.RemoteAddr),
+		ws:       ws,
+		sendCh:   make(chan []byte, wsSendQueueSize),
+		ctx:      connCtx,
+		cancel:   connCancel,
 	}
 
 	h.register(conn)
@@ -236,7 +296,7 @@ func (h *Hub) readLoop(conn *clientConn) {
 		if !h.isActiveConn(conn) {
 			return
 		}
-		h.handleRawMessage(conn.userID, data)
+		h.handleRawMessage(conn, data)
 	}
 }
 
@@ -263,7 +323,8 @@ func (h *Hub) sendError(userID string, code string, message string) {
 	})
 }
 
-func (h *Hub) handleRawMessage(userID string, data []byte) {
+func (h *Hub) handleRawMessage(conn *clientConn, data []byte) {
+	userID := conn.userID
 	var env envelope
 	if err := json.Unmarshal(data, &env); err != nil || env.Type == "" {
 		h.sendError(userID, "invalid_json", "不正なメッセージ形式です")
@@ -272,7 +333,7 @@ func (h *Hub) handleRawMessage(userID string, data []byte) {
 
 	switch env.Type {
 	case eventMatchJoin:
-		h.handleMatchJoin(userID, env.Payload)
+		h.handleMatchJoin(conn, env.Payload)
 	case eventMatchCancel:
 		h.handleMatchCancel(userID)
 	case eventChatSend:
@@ -302,11 +363,34 @@ func (h *Hub) handleRawMessage(userID string, data []byte) {
 	}
 }
 
-func (h *Hub) handleMatchJoin(userID string, raw json.RawMessage) {
+func (h *Hub) handleMatchJoin(conn *clientConn, raw json.RawMessage) {
+	userID := conn.userID
 	var payload matchJoinPayload
 	if len(raw) > 0 {
 		if err := json.Unmarshal(raw, &payload); err != nil {
 			h.sendError(userID, "invalid_payload", "ニックネームの形式が不正です")
+			return
+		}
+	}
+
+	if payload.TurnstileToken != "" && !isValidTurnstileTokenFormat(payload.TurnstileToken) {
+		h.sendError(userID, "turnstile_failed", "ボット対策の確認に失敗しました")
+		return
+	}
+
+	if verifier := h.getTurnstileVerifier(); verifier != nil {
+		baseCtx := conn.ctx
+		if baseCtx == nil {
+			baseCtx = context.Background()
+		}
+		verifyCtx, cancel := context.WithTimeout(baseCtx, turnstileVerifyTimeout)
+		verifyErr := verifier.Verify(verifyCtx, payload.TurnstileToken, conn.remoteIP)
+		cancel()
+		if !h.isActiveConn(conn) {
+			return
+		}
+		if verifyErr != nil {
+			h.sendError(userID, "turnstile_failed", "ボット対策の確認に失敗しました")
 			return
 		}
 	}
@@ -355,12 +439,29 @@ func (h *Hub) handleCallAccept(userID string, raw json.RawMessage) {
 	}
 
 	go func() {
+		provider := h.getCallProvider()
+		if provider == nil {
+			if h.store.AbortAcceptCall(res.RoomID, res.CallID, h.sendEvent) {
+				h.sendError(userID, "call_provider_failed", "通話サーバーの準備に失敗しました")
+			}
+			return
+		}
+
+		if allowed, _ := h.allowTurnCredentialsPairRate(res.CallerID, res.CalleeID, res.RoomID, h.store.Now()); !allowed {
+			if h.store.AbortAcceptCall(res.RoomID, res.CallID, h.sendEvent) {
+				h.sendError(userID, "rate_limit_exceeded", "通話サーバーの準備回数上限に達しました")
+			}
+			return
+		}
+
 		ctx, cancel := context.WithTimeout(context.Background(), callIssueTimeout)
 		defer cancel()
 
-		callerCreds, errCaller := h.callProvider.IssueCredentials(ctx, res.RoomID, res.CallerID)
-		calleeCreds, errCallee := h.callProvider.IssueCredentials(ctx, res.RoomID, res.CalleeID)
-		if errCaller != nil || errCallee != nil {
+		callerCreds, errCaller := provider.IssueCredentials(ctx, res.RoomID, res.CallerID)
+		calleeCreds, errCallee := provider.IssueCredentials(ctx, res.RoomID, res.CalleeID)
+		if errCaller != nil || errCallee != nil ||
+			call.ValidateSessionCredentials(callerCreds) != nil ||
+			call.ValidateSessionCredentials(calleeCreds) != nil {
 			if h.store.AbortAcceptCall(res.RoomID, res.CallID, h.sendEvent) {
 				h.sendError(userID, "call_provider_failed", "通話サーバーの準備に失敗しました")
 			}
