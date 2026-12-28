@@ -26,13 +26,14 @@ var businessModules = []string{
 }
 
 var registeredInternalPackages = map[string]bool{
-	"internal/matching":      true,
-	"internal/room":          true,
-	"internal/call":          true,
-	"internal/safety":        true,
-	"internal/adapter/ddb":   true,
-	"internal/adapter/turn":  true,
-	"internal/adapter/apigw": true,
+	"internal/matching":          true,
+	"internal/room":              true,
+	"internal/call":              true,
+	"internal/safety":            true,
+	"internal/adapter/ddb":       true,
+	"internal/adapter/turn":      true,
+	"internal/adapter/apigw":     true,
+	"internal/adapter/turnstile": true,
 }
 
 var forbiddenTimeSymbols = map[string]bool{
