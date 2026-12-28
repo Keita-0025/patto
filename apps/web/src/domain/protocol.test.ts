@@ -142,4 +142,48 @@ describe("protocol boundary parser", () => {
 			isWithinCodePointLimit(`${emoji500}😀`, MAX_CHAT_MESSAGE_LENGTH),
 		).toBe(false);
 	});
+
+	it("serializes optional turnstileToken on match.join and parses call.ready with empty or omitted iceServers", () => {
+		expect(
+			JSON.parse(
+				serializeClientEvent({
+					type: "match.join",
+					payload: { nickname: "アリス" },
+				}),
+			),
+		).toEqual({
+			type: "match.join",
+			payload: { nickname: "アリス" },
+		});
+
+		expect(
+			JSON.parse(
+				serializeClientEvent({
+					type: "match.join",
+					payload: { nickname: "アリス", turnstileToken: "ts-token-1" },
+				}),
+			),
+		).toEqual({
+			type: "match.join",
+			payload: { nickname: "アリス", turnstileToken: "ts-token-1" },
+		});
+
+		for (const payload of [
+			{ roomId: "room-prod", isCaller: true },
+			{ roomId: "room-prod", iceServers: [], isCaller: true },
+			{ roomId: "room-prod", iceServers: null, isCaller: true },
+		]) {
+			expect(
+				parseServerEvent(JSON.stringify({ type: "call.ready", payload })),
+			).toEqual({
+				type: "call.ready",
+				payload: {
+					roomId: "room-prod",
+					iceServers: [],
+					ttlSeconds: 300,
+					isCaller: true,
+				},
+			});
+		}
+	});
 });

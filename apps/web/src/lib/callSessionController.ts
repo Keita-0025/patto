@@ -16,6 +16,13 @@ import {
 	type CallClientOptions,
 	createCallClient,
 } from "./callClient";
+import {
+	createTurnCredentialsClient,
+	describeTurnCredentialsError,
+	type TurnCredentials,
+	type TurnCredentialsMode,
+	type TurnCredentialsRequest,
+} from "./turnCredentialsClient";
 
 export interface CallSessionControllerDeps {
 	sendEvent: (event: ClientEvent) => void;
@@ -26,6 +33,11 @@ export interface CallSessionControllerDeps {
 	createClient?: (options: CallClientOptions) => CallClient;
 	applyMute?: (stream: MediaStream | null, muted: boolean) => void;
 	stopStream?: (stream: MediaStream | null) => void;
+	turnCredentialsMode?: TurnCredentialsMode;
+	fetchTurnCredentials?: (
+		request: TurnCredentialsRequest,
+	) => Promise<TurnCredentials>;
+	getUserId?: () => string | null;
 }
 
 export interface CallSessionController {
@@ -43,12 +55,19 @@ export function createCallSessionController(
 	const makeClient = deps.createClient ?? createCallClient;
 	const applyMute = deps.applyMute ?? setStreamMuted;
 	const stopStream = deps.stopStream ?? stopMediaStream;
+	const turnCredentialsMode: TurnCredentialsMode =
+		deps.turnCredentialsMode ?? "auto";
+	const fetchCredentials =
+		deps.fetchTurnCredentials ?? createTurnCredentialsClient().fetchCredentials;
 
 	let activeRoomId: string | null = null;
+	let currentUserId: string | null = null;
+	let sessionActive = false;
 	let callEpoch = 0;
 	let callMuted = false;
 	let callClient: CallClient | null = null;
 	let localStream: MediaStream | null = null;
+	let credentialsAbortController: AbortController | null = null;
 	let remoteDescReady = false;
 	let pendingIce: RelayIceCandidateData[] = [];
 	let pendingOffer: { roomId: string; sdp: string } | null = null;
@@ -58,6 +77,9 @@ export function createCallSessionController(
 
 	const cleanup = () => {
 		callEpoch += 1;
+		sessionActive = false;
+		credentialsAbortController?.abort();
+		credentialsAbortController = null;
 		callClient?.close();
 		callClient = null;
 		stopStream(localStream);
@@ -128,11 +150,46 @@ export function createCallSessionController(
 		iceServers: IceServerConfig[],
 		isCaller: boolean,
 	) => {
-		if (activeRoomId !== roomId) {
+		if (activeRoomId !== roomId || sessionActive) {
 			return;
 		}
 		cleanup();
+		sessionActive = true;
 		const epoch = callEpoch;
+
+		let resolvedIceServers: IceServerConfig[] = iceServers;
+		const shouldFetchHttp =
+			turnCredentialsMode === "http" ||
+			(turnCredentialsMode === "auto" && iceServers.length === 0);
+
+		if (shouldFetchHttp) {
+			const abortController = new AbortController();
+			credentialsAbortController = abortController;
+			try {
+				const userId = currentUserId ?? deps.getUserId?.() ?? "";
+				const credentials = await fetchCredentials({
+					roomId,
+					userId,
+					signal: abortController.signal,
+				});
+				if (!isCurrent(epoch, roomId)) {
+					return;
+				}
+				resolvedIceServers = credentials.iceServers;
+			} catch (err) {
+				if (!isCurrent(epoch, roomId)) {
+					return;
+				}
+				cleanup();
+				deps.sendEvent({ type: "call.end", payload: { roomId } });
+				deps.onCallFailed(describeTurnCredentialsError(err));
+				return;
+			} finally {
+				if (credentialsAbortController === abortController) {
+					credentialsAbortController = null;
+				}
+			}
+		}
 
 		try {
 			const stream = await requestMic();
@@ -144,7 +201,7 @@ export function createCallSessionController(
 			applyMute(stream, callMuted);
 
 			const client = makeClient({
-				iceServers,
+				iceServers: resolvedIceServers,
 				onRelayIceCandidate: (candidate) => {
 					if (!isCurrent(epoch, roomId)) {
 						return;
@@ -206,6 +263,10 @@ export function createCallSessionController(
 	};
 
 	const handleServerEvent = async (event: ServerEvent) => {
+		if (event.type === "session.ready") {
+			currentUserId = event.payload.userId;
+			return;
+		}
 		if (event.type === "match.found") {
 			cleanup();
 			activeRoomId = event.payload.roomId;
