@@ -5,6 +5,8 @@ import (
 	"log/slog"
 	"os"
 	"time"
+
+	"github.com/aws/aws-lambda-go/lambda"
 )
 
 const bootstrapTimeout = 10 * time.Second
@@ -14,23 +16,37 @@ func main() {
 }
 
 func run() int {
+	return runWith(os.Getenv, lambda.Start)
+}
+
+func runWith(getenv func(string) string, startFn func(handler any)) int {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	ctx, cancel := context.WithTimeout(context.Background(), bootstrapTimeout)
 	defer cancel()
 
-	app, err := bootstrapFromEnv(ctx, os.Getenv)
+	app, err := bootstrapFromEnv(ctx, getenv)
 	if err != nil {
 		logger.Error("patto lambda initialization failed", "error", err)
 		return 1
 	}
 
-	logger.Info("patto lambda adapters initialized",
+	handler, err := NewHandlerFromApp(app, logger)
+	if err != nil {
+		logger.Error("patto lambda handler wiring failed", "error", err)
+		return 1
+	}
+
+	logger.Info("patto lambda ready",
 		"table", app.Config.TableName,
 		"turnKeyId", app.Config.TurnKeyID,
 		"ssmTurnParam", app.Config.SSMTurnParam,
 		"turnTTLSeconds", app.Config.TurnTTLSeconds,
+		"turnstileConfigured", app.Config.SSMTurnstileParam != "",
+		"allowedOriginsCount", len(app.Config.AllowedOrigins),
 		"apigwConfigured", app.Notifier != nil,
 	)
+
+	startFn(handler.Handle)
 	return 0
 }
 
