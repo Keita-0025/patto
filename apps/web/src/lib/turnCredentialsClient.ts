@@ -489,6 +489,10 @@ export function createTurnCredentialsClient(
 				}
 
 				if (!response.ok) {
+					try {
+						void response.body?.cancel().catch(() => {});
+					} catch {}
+					abortController.abort();
 					throw new TurnCredentialsError(
 						"http_error",
 						`TURN credentials endpoint returned HTTP ${response.status}`,

@@ -327,6 +327,58 @@ describe("turnCredentialsClient", () => {
 		).rejects.toMatchObject({ code: "invalid_response" });
 	});
 
+	it("cancels unread response body and aborts internal signal on non-2xx HTTP errors while preserving status", async () => {
+		let streamCancelled = false;
+		let capturedSignal: AbortSignal | undefined;
+		const streamingErrorClient = createTurnCredentialsClient({
+			fetchImpl: async (_input, init) => {
+				capturedSignal = init?.signal ?? undefined;
+				const body = new ReadableStream<Uint8Array>({
+					cancel() {
+						streamCancelled = true;
+					},
+				});
+				return new Response(body, { status: 503 });
+			},
+		});
+
+		await expect(
+			streamingErrorClient.fetchCredentials({
+				roomId: "room-http-err",
+				userId: "guest-1",
+			}),
+		).rejects.toMatchObject({ code: "http_error", status: 503 });
+		expect(streamCancelled).toBe(true);
+		expect(capturedSignal?.aborted).toBe(true);
+
+		let rejectingCancelCalled = false;
+		let secondSignal: AbortSignal | undefined;
+		const rejectingCancelClient = createTurnCredentialsClient({
+			fetchImpl: async (_input, init) => {
+				secondSignal = init?.signal ?? undefined;
+				return {
+					ok: false,
+					status: 502,
+					body: {
+						cancel() {
+							rejectingCancelCalled = true;
+							return Promise.reject(new Error("cancel failed"));
+						},
+					},
+				} as unknown as Response;
+			},
+		});
+
+		await expect(
+			rejectingCancelClient.fetchCredentials({
+				roomId: "room-http-err-2",
+				userId: "guest-1",
+			}),
+		).rejects.toMatchObject({ code: "http_error", status: 502 });
+		expect(rejectingCancelCalled).toBe(true);
+		expect(secondSignal?.aborted).toBe(true);
+	});
+
 	it("aborts in-flight fetch and hanging response.json() on AbortSignal or timeout without misclassifying abort as timeout", async () => {
 		vi.useFakeTimers();
 
