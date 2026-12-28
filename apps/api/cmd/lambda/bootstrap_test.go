@@ -580,3 +580,222 @@ func TestInitAppErrorPathsAndNotifierRetry(t *testing.T) {
 		t.Fatalf("expected retry after failure to succeed, got n=%v err=%v", n, secondErr)
 	}
 }
+
+func TestLoadConfigExtendedOptionsAndValidation(t *testing.T) {
+	cfg, err := LoadConfig(mapEnv(map[string]string{
+		EnvTableName:         "patto-dev-main",
+		EnvTurnKeyID:         "k1",
+		EnvSSMTurnParam:      "/patto/dev/turn-api-token",
+		EnvAllowedOrigins:    " https://Patto.Example.com , http://localhost:5173 , https://patto.example.com ",
+		EnvSSMTurnstileParam: "/patto/dev/turnstile-secret-key",
+		EnvTurnstileHostname: "patto.example.com",
+		EnvTurnstileAction:   "match_join",
+		EnvTurnRateLimitUser: "7",
+		EnvTurnRateLimitRoom: "14",
+	}))
+	if err != nil {
+		t.Fatalf("LoadConfig extended: %v", err)
+	}
+	if len(cfg.AllowedOrigins) != 2 || cfg.AllowedOrigins[0] != "https://patto.example.com" || cfg.AllowedOrigins[1] != "http://localhost:5173" {
+		t.Fatalf("unexpected AllowedOrigins: %+v", cfg.AllowedOrigins)
+	}
+	if cfg.SSMTurnstileParam != "/patto/dev/turnstile-secret-key" || cfg.TurnstileHostname != "patto.example.com" || cfg.TurnstileAction != "match_join" {
+		t.Fatalf("unexpected Turnstile config: %+v", cfg)
+	}
+	if cfg.TurnRateLimitUser != 7 || cfg.TurnRateLimitRoom != 14 {
+		t.Fatalf("unexpected rate limits: user=%d room=%d", cfg.TurnRateLimitUser, cfg.TurnRateLimitRoom)
+	}
+
+	legacyTurnstileCfg, err := LoadConfig(mapEnv(map[string]string{
+		EnvTableName:                 "patto-dev-main",
+		EnvTurnKeyID:                 "k1",
+		EnvSSMTurnParam:              "/patto/dev/turn-api-token",
+		"TURNSTILE_SECRET_SSM_PARAM": "/patto/dev/legacy-turnstile",
+	}))
+	if err != nil {
+		t.Fatalf("LoadConfig legacy turnstile: %v", err)
+	}
+	if legacyTurnstileCfg.SSMTurnstileParam != "/patto/dev/legacy-turnstile" {
+		t.Fatalf("SSMTurnstileParam = %q, want legacy fallback", legacyTurnstileCfg.SSMTurnstileParam)
+	}
+	if legacyTurnstileCfg.TurnRateLimitUser != DefaultTurnRateLimitUser || legacyTurnstileCfg.TurnRateLimitRoom != DefaultTurnRateLimitRoom {
+		t.Fatalf("unexpected default rate limits: %+v", legacyTurnstileCfg)
+	}
+
+	invalidCases := []struct {
+		name string
+		env  map[string]string
+	}{
+		{
+			name: "wildcard origin rejected",
+			env: map[string]string{
+				EnvTableName:      "patto-dev-main",
+				EnvTurnKeyID:      "k1",
+				EnvSSMTurnParam:   "/patto/dev/turn-api-token",
+				EnvAllowedOrigins: "*",
+			},
+		},
+		{
+			name: "origin with path rejected",
+			env: map[string]string{
+				EnvTableName:      "patto-dev-main",
+				EnvTurnKeyID:      "k1",
+				EnvSSMTurnParam:   "/patto/dev/turn-api-token",
+				EnvAllowedOrigins: "https://patto.example.com/chat",
+			},
+		},
+		{
+			name: "empty comma-only origins rejected",
+			env: map[string]string{
+				EnvTableName:      "patto-dev-main",
+				EnvTurnKeyID:      "k1",
+				EnvSSMTurnParam:   "/patto/dev/turn-api-token",
+				EnvAllowedOrigins: " , , ",
+			},
+		},
+		{
+			name: "zero user rate limit rejected",
+			env: map[string]string{
+				EnvTableName:         "patto-dev-main",
+				EnvTurnKeyID:         "k1",
+				EnvSSMTurnParam:      "/patto/dev/turn-api-token",
+				EnvTurnRateLimitUser: "0",
+			},
+		},
+		{
+			name: "room rate limit below 2 rejected",
+			env: map[string]string{
+				EnvTableName:         "patto-dev-main",
+				EnvTurnKeyID:         "k1",
+				EnvSSMTurnParam:      "/patto/dev/turn-api-token",
+				EnvTurnRateLimitRoom: "1",
+			},
+		},
+		{
+			name: "excessive room rate limit rejected",
+			env: map[string]string{
+				EnvTableName:         "patto-dev-main",
+				EnvTurnKeyID:         "k1",
+				EnvSSMTurnParam:      "/patto/dev/turn-api-token",
+				EnvTurnRateLimitRoom: "10001",
+			},
+		},
+		{
+			name: "non-numeric rate limit rejected",
+			env: map[string]string{
+				EnvTableName:         "patto-dev-main",
+				EnvTurnKeyID:         "k1",
+				EnvSSMTurnParam:      "/patto/dev/turn-api-token",
+				EnvTurnRateLimitUser: "many",
+			},
+		},
+		{
+			name: "invalid turnstile hostname rejected",
+			env: map[string]string{
+				EnvTableName:         "patto-dev-main",
+				EnvTurnKeyID:         "k1",
+				EnvSSMTurnParam:      "/patto/dev/turn-api-token",
+				EnvTurnstileHostname: "https://patto.example.com",
+			},
+		},
+	}
+
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, loadErr := LoadConfig(mapEnv(tc.env)); !errors.Is(loadErr, ErrInvalidConfig) {
+				t.Fatalf("expected ErrInvalidConfig, got %v", loadErr)
+			}
+		})
+	}
+}
+
+func TestInitAppTurnstileSSMWiringAndNoopFallback(t *testing.T) {
+	const turnSecret = "turn-secret-ssm-value"
+	const turnstileSecret = "turnstile-secret-ssm-value"
+
+	ssmClient := &stubSSM{
+		fn: func(_ context.Context, in *ssm.GetParameterInput) (*ssm.GetParameterOutput, error) {
+			if !aws.ToBool(in.WithDecryption) {
+				t.Error("expected WithDecryption=true")
+			}
+			switch aws.ToString(in.Name) {
+			case "/patto/dev/turn-api-token":
+				return &ssm.GetParameterOutput{
+					Parameter: &ssmtypes.Parameter{Name: in.Name, Value: aws.String(turnSecret)},
+				}, nil
+			case "/patto/dev/turnstile-secret-key":
+				return &ssm.GetParameterOutput{
+					Parameter: &ssmtypes.Parameter{Name: in.Name, Value: aws.String(turnstileSecret)},
+				}, nil
+			default:
+				return nil, errors.New("unknown parameter")
+			}
+		},
+	}
+
+	noopCfg, err := LoadConfig(mapEnv(map[string]string{
+		EnvTableName:    "patto-dev-main",
+		EnvTurnKeyID:    "k1",
+		EnvSSMTurnParam: "/patto/dev/turn-api-token",
+	}))
+	if err != nil {
+		t.Fatalf("LoadConfig noop: %v", err)
+	}
+	noopApp, err := InitApp(context.Background(), noopCfg, Dependencies{
+		DDB: &stubDDB{},
+		SSM: ssmClient,
+	})
+	if err != nil {
+		t.Fatalf("InitApp noop: %v", err)
+	}
+	if verifyErr := noopApp.Turnstile.Verify(context.Background(), "", ""); verifyErr != nil {
+		t.Fatalf("expected noop verifier to pass when Turnstile SSM param is unset: %v", verifyErr)
+	}
+	if ssmClient.calls.Load() != 1 {
+		t.Fatalf("expected only TURN SSM call when Turnstile param unset, got %d", ssmClient.calls.Load())
+	}
+
+	tsCfg, err := LoadConfig(mapEnv(map[string]string{
+		EnvTableName:         "patto-dev-main",
+		EnvTurnKeyID:         "k1",
+		EnvSSMTurnParam:      "/patto/dev/turn-api-token",
+		EnvSSMTurnstileParam: "/patto/dev/turnstile-secret-key",
+		EnvTurnstileHostname: "patto.example.com",
+		EnvTurnstileAction:   "match_join",
+	}))
+	if err != nil {
+		t.Fatalf("LoadConfig turnstile: %v", err)
+	}
+	tsApp, err := InitApp(context.Background(), tsCfg, Dependencies{
+		DDB: &stubDDB{},
+		SSM: ssmClient,
+	})
+	if err != nil {
+		t.Fatalf("InitApp turnstile: %v", err)
+	}
+	if verifyErr := tsApp.Turnstile.Verify(context.Background(), "", ""); verifyErr == nil {
+		t.Fatal("expected HTTP Turnstile verifier to reject empty token")
+	}
+	if ssmClient.calls.Load() != 3 {
+		t.Fatalf("expected 3 total SSM calls (1 turn + 1 turn + 1 turnstile), got %d", ssmClient.calls.Load())
+	}
+	if formatted := fmt.Sprintf("%+v", tsApp); strings.Contains(formatted, turnstileSecret) || strings.Contains(formatted, turnSecret) {
+		t.Fatal("secret leaked into App formatting")
+	}
+
+	handler, err := NewHandlerFromApp(tsApp, nil)
+	if err != nil || handler == nil {
+		t.Fatalf("NewHandlerFromApp failed: handler=%v err=%v", handler, err)
+	}
+	if _, nilErr := NewHandlerFromApp(nil, nil); !errors.Is(nilErr, ErrInvalidConfig) {
+		t.Fatalf("expected ErrInvalidConfig for nil app, got %v", nilErr)
+	}
+
+	started := false
+	code := runWith(mapEnv(map[string]string{}), func(_ any) {
+		started = true
+	})
+	if code != 1 || started {
+		t.Fatalf("runWith invalid env = (code=%d, started=%v), want (1, false)", code, started)
+	}
+}

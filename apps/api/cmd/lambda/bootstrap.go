@@ -21,7 +21,9 @@ import (
 	"github.com/Keita-0025/patto/apps/api/internal/adapter/apigw"
 	"github.com/Keita-0025/patto/apps/api/internal/adapter/ddb"
 	"github.com/Keita-0025/patto/apps/api/internal/adapter/turn"
+	"github.com/Keita-0025/patto/apps/api/internal/adapter/turnstile"
 	"github.com/Keita-0025/patto/apps/api/internal/call"
+	"github.com/Keita-0025/patto/apps/api/internal/safety"
 )
 
 const (
@@ -33,12 +35,24 @@ const (
 	EnvTurnHTTPTimeoutMS = "PATTO_TURN_HTTP_TIMEOUT_MS"
 	EnvTurnBaseURL       = "PATTO_TURN_BASE_URL"
 	EnvAWSRegion         = "AWS_REGION"
+	EnvAllowedOrigins    = "PATTO_ALLOWED_ORIGINS"
+	EnvSSMTurnstileParam = "PATTO_SSM_TURNSTILE_SECRET_PARAM"
+	EnvTurnstileHostname = "PATTO_TURNSTILE_HOSTNAME"
+	EnvTurnstileAction   = "PATTO_TURNSTILE_ACTION"
+	EnvTurnRateLimitUser = "PATTO_TURN_RATE_LIMIT_USER"
+	EnvTurnRateLimitRoom = "PATTO_TURN_RATE_LIMIT_ROOM"
 
-	legacyEnvTableName    = "DYNAMODB_TABLE"
-	legacyEnvTurnKeyID    = "TURN_KEY_ID"
-	legacyEnvSSMTurnParam = "TURN_API_TOKEN_SSM_PARAM"
+	legacyEnvTableName         = "DYNAMODB_TABLE"
+	legacyEnvTurnKeyID         = "TURN_KEY_ID"
+	legacyEnvSSMTurnParam      = "TURN_API_TOKEN_SSM_PARAM"
+	legacyEnvSSMTurnstileParam = "TURNSTILE_SECRET_SSM_PARAM"
+
+	DefaultTurnRateLimitUser = 5
+	DefaultTurnRateLimitRoom = 10
+	DefaultTurnRateWindow    = 10 * time.Minute
 
 	maxTurnHTTPTimeout = 30 * time.Second
+	maxTurnRateLimit   = 10000
 )
 
 var (
@@ -53,14 +67,20 @@ type SSMAPI interface {
 var _ SSMAPI = (*ssm.Client)(nil)
 
 type Config struct {
-	TableName       string
-	TurnKeyID       string
-	SSMTurnParam    string
-	APIGWEndpoint   string
-	TurnTTLSeconds  int
-	TurnHTTPTimeout time.Duration
-	TurnBaseURL     string
-	AWSRegion       string
+	TableName         string
+	TurnKeyID         string
+	SSMTurnParam      string
+	APIGWEndpoint     string
+	TurnTTLSeconds    int
+	TurnHTTPTimeout   time.Duration
+	TurnBaseURL       string
+	AWSRegion         string
+	AllowedOrigins    []string
+	SSMTurnstileParam string
+	TurnstileHostname string
+	TurnstileAction   string
+	TurnRateLimitUser int
+	TurnRateLimitRoom int
 }
 
 func LoadConfig(getenv func(string) string) (Config, error) {
@@ -79,14 +99,27 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 	}
 
 	cfg := Config{
-		TableName:       readEnv(EnvTableName, legacyEnvTableName),
-		TurnKeyID:       readEnv(EnvTurnKeyID, legacyEnvTurnKeyID),
-		SSMTurnParam:    readEnv(EnvSSMTurnParam, legacyEnvSSMTurnParam),
-		APIGWEndpoint:   readEnv(EnvAPIGWEndpoint, ""),
-		TurnTTLSeconds:  turn.DefaultTTLSeconds,
-		TurnHTTPTimeout: turn.DefaultHTTPTimeout,
-		TurnBaseURL:     readEnv(EnvTurnBaseURL, ""),
-		AWSRegion:       readEnv(EnvAWSRegion, ""),
+		TableName:         readEnv(EnvTableName, legacyEnvTableName),
+		TurnKeyID:         readEnv(EnvTurnKeyID, legacyEnvTurnKeyID),
+		SSMTurnParam:      readEnv(EnvSSMTurnParam, legacyEnvSSMTurnParam),
+		APIGWEndpoint:     readEnv(EnvAPIGWEndpoint, ""),
+		TurnTTLSeconds:    turn.DefaultTTLSeconds,
+		TurnHTTPTimeout:   turn.DefaultHTTPTimeout,
+		TurnBaseURL:       readEnv(EnvTurnBaseURL, ""),
+		AWSRegion:         readEnv(EnvAWSRegion, ""),
+		SSMTurnstileParam: readEnv(EnvSSMTurnstileParam, legacyEnvSSMTurnstileParam),
+		TurnstileHostname: readEnv(EnvTurnstileHostname, ""),
+		TurnstileAction:   readEnv(EnvTurnstileAction, ""),
+		TurnRateLimitUser: DefaultTurnRateLimitUser,
+		TurnRateLimitRoom: DefaultTurnRateLimitRoom,
+	}
+
+	if rawOrigins := readEnv(EnvAllowedOrigins, ""); rawOrigins != "" {
+		origins, err := parseAllowedOrigins(rawOrigins)
+		if err != nil {
+			return Config{}, fmt.Errorf("%w: %s: %w", ErrInvalidConfig, EnvAllowedOrigins, err)
+		}
+		cfg.AllowedOrigins = origins
 	}
 
 	if rawTTL := readEnv(EnvTurnTTLSeconds, ""); rawTTL != "" {
@@ -108,6 +141,22 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 		cfg.TurnHTTPTimeout = time.Duration(ms) * time.Millisecond
 	}
 
+	if rawUserLimit := readEnv(EnvTurnRateLimitUser, ""); rawUserLimit != "" {
+		limit, err := strconv.Atoi(rawUserLimit)
+		if err != nil || limit < 1 || limit > maxTurnRateLimit {
+			return Config{}, fmt.Errorf("%w: %s must be between 1 and %d", ErrInvalidConfig, EnvTurnRateLimitUser, maxTurnRateLimit)
+		}
+		cfg.TurnRateLimitUser = limit
+	}
+
+	if rawRoomLimit := readEnv(EnvTurnRateLimitRoom, ""); rawRoomLimit != "" {
+		limit, err := strconv.Atoi(rawRoomLimit)
+		if err != nil || limit < 2 || limit > maxTurnRateLimit {
+			return Config{}, fmt.Errorf("%w: %s must be between 2 and %d", ErrInvalidConfig, EnvTurnRateLimitRoom, maxTurnRateLimit)
+		}
+		cfg.TurnRateLimitRoom = limit
+	}
+
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
 	}
@@ -123,6 +172,9 @@ func (c Config) Validate() error {
 	}
 	if !isValidSSMParamName(c.SSMTurnParam) {
 		return fmt.Errorf("%w: %s is invalid", ErrInvalidConfig, EnvSSMTurnParam)
+	}
+	if c.SSMTurnstileParam != "" && !isValidSSMParamName(c.SSMTurnstileParam) {
+		return fmt.Errorf("%w: %s is invalid", ErrInvalidConfig, EnvSSMTurnstileParam)
 	}
 	if c.TurnTTLSeconds < turn.MinTTLSeconds || c.TurnTTLSeconds > turn.MaxTTLSeconds {
 		return fmt.Errorf("%w: %w", ErrInvalidConfig, turn.ErrInvalidTTL)
@@ -140,7 +192,38 @@ func (c Config) Validate() error {
 			return fmt.Errorf("%w: %s: %w", ErrInvalidConfig, EnvTurnBaseURL, err)
 		}
 	}
+	for _, rawOrigin := range c.AllowedOrigins {
+		if _, err := normalizeOrigin(rawOrigin); err != nil {
+			return fmt.Errorf("%w: %s: %w", ErrInvalidConfig, EnvAllowedOrigins, err)
+		}
+	}
+	if c.TurnstileHostname != "" && (!isValidHeaderToken(c.TurnstileHostname) || strings.ContainsAny(c.TurnstileHostname, "/:?#")) {
+		return fmt.Errorf("%w: %s is invalid", ErrInvalidConfig, EnvTurnstileHostname)
+	}
+	if c.TurnstileAction != "" && !isValidHeaderToken(c.TurnstileAction) {
+		return fmt.Errorf("%w: %s is invalid", ErrInvalidConfig, EnvTurnstileAction)
+	}
+	if c.TurnRateLimitUser < 0 || c.TurnRateLimitUser > maxTurnRateLimit {
+		return fmt.Errorf("%w: %s must be between 1 and %d", ErrInvalidConfig, EnvTurnRateLimitUser, maxTurnRateLimit)
+	}
+	if c.TurnRateLimitRoom < 0 || c.TurnRateLimitRoom == 1 || c.TurnRateLimitRoom > maxTurnRateLimit {
+		return fmt.Errorf("%w: %s must be between 2 and %d", ErrInvalidConfig, EnvTurnRateLimitRoom, maxTurnRateLimit)
+	}
 	return nil
+}
+
+func (c Config) effectiveTurnRateLimitUser() int {
+	if c.TurnRateLimitUser <= 0 {
+		return DefaultTurnRateLimitUser
+	}
+	return c.TurnRateLimitUser
+}
+
+func (c Config) effectiveTurnRateLimitRoom() int {
+	if c.TurnRateLimitRoom <= 0 {
+		return DefaultTurnRateLimitRoom
+	}
+	return c.TurnRateLimitRoom
 }
 
 type CachedSecretLoader struct {
@@ -193,20 +276,9 @@ func (l *CachedSecretLoader) Load(ctx context.Context) (turn.SecretString, error
 		return l.cached, nil
 	}
 
-	out, err := l.client.GetParameter(ctx, &ssm.GetParameterInput{
-		Name:           aws.String(l.paramName),
-		WithDecryption: aws.Bool(true),
-	})
+	raw, err := fetchSSMSecret(ctx, l.client, l.paramName)
 	if err != nil {
-		return turn.SecretString{}, fmt.Errorf("lambda: fetch ssm parameter %s: %w", l.paramName, err)
-	}
-	if out == nil || out.Parameter == nil || out.Parameter.Value == nil {
-		return turn.SecretString{}, ErrEmptySecret
-	}
-
-	raw := *out.Parameter.Value
-	if strings.TrimSpace(raw) == "" || strings.ContainsAny(raw, "\r\n\x00") {
-		return turn.SecretString{}, ErrEmptySecret
+		return turn.SecretString{}, err
 	}
 
 	secret := turn.NewSecretString(raw)
@@ -215,14 +287,35 @@ func (l *CachedSecretLoader) Load(ctx context.Context) (turn.SecretString, error
 	return secret, nil
 }
 
+func fetchSSMSecret(ctx context.Context, client SSMAPI, paramName string) (string, error) {
+	out, err := client.GetParameter(ctx, &ssm.GetParameterInput{
+		Name:           aws.String(paramName),
+		WithDecryption: aws.Bool(true),
+	})
+	if err != nil {
+		return "", fmt.Errorf("lambda: fetch ssm parameter %s: %w", paramName, err)
+	}
+	if out == nil || out.Parameter == nil || out.Parameter.Value == nil {
+		return "", ErrEmptySecret
+	}
+
+	raw := *out.Parameter.Value
+	if strings.TrimSpace(raw) == "" || strings.ContainsAny(raw, "\r\n\x00") {
+		return "", ErrEmptySecret
+	}
+	return raw, nil
+}
+
 type Dependencies struct {
-	DDB             ddb.API
-	SSM             SSMAPI
-	APIGW           apigw.ConnectionPoster
-	APIGWFactory    func(endpoint string) (apigw.ConnectionPoster, error)
-	TurnHTTPClient  *http.Client
-	TurnRateLimiter turn.RateLimiter
-	Clock           func() time.Time
+	DDB                 ddb.API
+	SSM                 SSMAPI
+	APIGW               apigw.ConnectionPoster
+	APIGWFactory        func(endpoint string) (apigw.ConnectionPoster, error)
+	TurnHTTPClient      *http.Client
+	TurnRateLimiter     turn.RateLimiter
+	TurnstileHTTPClient *http.Client
+	TurnstileVerifier   turnstile.Verifier
+	Clock               func() time.Time
 }
 
 func NewAWSDependencies(ctx context.Context, cfg Config) (Dependencies, error) {
@@ -263,11 +356,16 @@ func NewAWSDependencies(ctx context.Context, cfg Config) (Dependencies, error) {
 }
 
 type App struct {
-	Config      Config
-	Store       *ddb.Store
-	Turn        call.Provider
-	Notifier    *apigw.Notifier
-	TokenLoader *CachedSecretLoader
+	Config          Config
+	DDBClient       ddb.API
+	Store           *ddb.Store
+	Turn            call.Provider
+	Turnstile       turnstile.Verifier
+	Notifier        *apigw.Notifier
+	TokenLoader     *CachedSecretLoader
+	TurnUserLimiter *safety.RateLimiter
+	TurnRoomLimiter *safety.RateLimiter
+	Clock           func() time.Time
 
 	apigwFactory  func(endpoint string) (apigw.ConnectionPoster, error)
 	notifierMu    sync.Mutex
@@ -305,6 +403,11 @@ func InitApp(ctx context.Context, cfg Config, deps Dependencies) (*App, error) {
 	})
 	if err != nil {
 		return nil, fmt.Errorf("lambda: init turn client: %w", err)
+	}
+
+	turnstileVerifier, err := initTurnstileVerifier(ctx, cfg, deps)
+	if err != nil {
+		return nil, err
 	}
 
 	var storeOpts []ddb.Option
@@ -347,15 +450,55 @@ func InitApp(ctx context.Context, cfg Config, deps Dependencies) (*App, error) {
 		notifierCache[norm] = defaultNotifier
 	}
 
+	normalizedOrigins := make([]string, 0, len(cfg.AllowedOrigins))
+	for _, rawOrigin := range cfg.AllowedOrigins {
+		normOrigin, normErr := normalizeOrigin(rawOrigin)
+		if normErr != nil {
+			return nil, fmt.Errorf("%w: %s: %w", ErrInvalidConfig, EnvAllowedOrigins, normErr)
+		}
+		normalizedOrigins = append(normalizedOrigins, normOrigin)
+	}
+	cfg.AllowedOrigins = normalizedOrigins
+	cfg.TurnRateLimitUser = cfg.effectiveTurnRateLimitUser()
+	cfg.TurnRateLimitRoom = cfg.effectiveTurnRateLimitRoom()
+
 	return &App{
-		Config:        cfg,
-		Store:         store,
-		Turn:          turnClient,
-		Notifier:      defaultNotifier,
-		TokenLoader:   tokenLoader,
-		apigwFactory:  deps.APIGWFactory,
-		notifierCache: notifierCache,
+		Config:          cfg,
+		DDBClient:       deps.DDB,
+		Store:           store,
+		Turn:            turnClient,
+		Turnstile:       turnstileVerifier,
+		Notifier:        defaultNotifier,
+		TokenLoader:     tokenLoader,
+		TurnUserLimiter: safety.NewRateLimiter(cfg.TurnRateLimitUser, DefaultTurnRateWindow),
+		TurnRoomLimiter: safety.NewRateLimiter(cfg.TurnRateLimitRoom, DefaultTurnRateWindow),
+		Clock:           deps.Clock,
+		apigwFactory:    deps.APIGWFactory,
+		notifierCache:   notifierCache,
 	}, nil
+}
+
+func initTurnstileVerifier(ctx context.Context, cfg Config, deps Dependencies) (turnstile.Verifier, error) {
+	if deps.TurnstileVerifier != nil {
+		return deps.TurnstileVerifier, nil
+	}
+	if cfg.SSMTurnstileParam == "" {
+		return turnstile.NewNoopVerifier(), nil
+	}
+	rawSecret, err := fetchSSMSecret(ctx, deps.SSM, cfg.SSMTurnstileParam)
+	if err != nil {
+		return nil, err
+	}
+	verifier, err := turnstile.NewHTTPVerifier(turnstile.Config{
+		Secret:           turnstile.NewSecretString(rawSecret),
+		ExpectedHostname: cfg.TurnstileHostname,
+		ExpectedAction:   cfg.TurnstileAction,
+		HTTPClient:       deps.TurnstileHTTPClient,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("lambda: init turnstile verifier: %w", err)
+	}
+	return verifier, nil
 }
 
 func (a *App) NotifierForEndpoint(endpoint string) (*apigw.Notifier, error) {
@@ -403,6 +546,18 @@ func isValidSSMParamName(name string) bool {
 	return true
 }
 
+func isValidHeaderToken(raw string) bool {
+	if raw == "" || strings.TrimSpace(raw) != raw {
+		return false
+	}
+	for i := 0; i < len(raw); i++ {
+		if raw[i] <= 0x20 || raw[i] == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
 func normalizeHTTPSURL(raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if strings.ContainsAny(trimmed, "?#") {
@@ -416,4 +571,48 @@ func normalizeHTTPSURL(raw string) (string, error) {
 		return "", errors.New("endpoint must be https without credentials, query, or fragment")
 	}
 	return strings.TrimRight(parsed.String(), "/"), nil
+}
+
+func normalizeOrigin(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.ContainsAny(trimmed, "?#*") {
+		return "", errors.New("origin must be an exact http or https origin")
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil {
+		return "", errors.New("invalid origin url")
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", errors.New("origin scheme must be http or https")
+	}
+	if parsed.Hostname() == "" || parsed.User != nil || parsed.Path != "" || parsed.RawQuery != "" || parsed.ForceQuery || parsed.Fragment != "" {
+		return "", errors.New("origin must contain only scheme, host, and optional port")
+	}
+	return scheme + "://" + strings.ToLower(parsed.Host), nil
+}
+
+func parseAllowedOrigins(raw string) ([]string, error) {
+	parts := strings.Split(raw, ",")
+	seen := make(map[string]struct{}, len(parts))
+	origins := make([]string, 0, len(parts))
+	for _, part := range parts {
+		trimmed := strings.TrimSpace(part)
+		if trimmed == "" {
+			continue
+		}
+		normalized, err := normalizeOrigin(trimmed)
+		if err != nil {
+			return nil, err
+		}
+		if _, dup := seen[normalized]; dup {
+			continue
+		}
+		seen[normalized] = struct{}{}
+		origins = append(origins, normalized)
+	}
+	if len(origins) == 0 {
+		return nil, errors.New("must contain at least one valid origin when set")
+	}
+	return origins, nil
 }

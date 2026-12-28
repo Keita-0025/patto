@@ -1,4 +1,4 @@
-.PHONY: verify verify-go verify-web verify-ci-scripts
+.PHONY: verify verify-go verify-web verify-ci-scripts build-lambda
 
 verify: verify-go verify-web verify-ci-scripts
 
@@ -18,3 +18,6 @@ verify-web:
 
 verify-ci-scripts:
 	node --test scripts/ci/check-auto-merge-gate.test.mjs
+
+build-lambda:
+	mkdir -p dist/lambda && cd apps/api && GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -tags lambda.norpc -trimpath -ldflags="-s -w" -o ../../dist/lambda/bootstrap ./cmd/lambda
