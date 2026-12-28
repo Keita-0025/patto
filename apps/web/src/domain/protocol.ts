@@ -32,7 +32,10 @@ export interface ChatMessageItem {
 }
 
 export type ClientEvent =
-	| { type: "match.join"; payload: { nickname: string } }
+	| {
+			type: "match.join";
+			payload: { nickname: string; turnstileToken?: string };
+	  }
 	| { type: "match.cancel"; payload: Record<string, never> }
 	| { type: "chat.send"; payload: { roomId: string; text: string } }
 	| { type: "call.request"; payload: { roomId: string } }
@@ -221,7 +224,10 @@ export function parseServerEvent(raw: string): ServerEvent | null {
 		}
 		case "call.ready": {
 			const roomId = asString(payload.roomId);
-			const iceServers = parseIceServers(payload.iceServers);
+			const iceServers =
+				payload.iceServers === undefined || payload.iceServers === null
+					? []
+					: parseIceServers(payload.iceServers);
 			const isCaller = asBoolean(payload.isCaller);
 			const ttlSeconds =
 				typeof payload.ttlSeconds === "number" ? payload.ttlSeconds : 300;
