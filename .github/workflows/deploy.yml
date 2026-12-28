@@ -1,0 +1,159 @@
+name: Deploy
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: deploy-dev
+  cancel-in-progress: false
+
+jobs:
+  deploy-lambda:
+    name: Deploy Lambda
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Check AWS deploy secret
+        env:
+          AWS_DEPLOY_ROLE_ARN: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+        run: |
+          set -euo pipefail
+          trimmed="${AWS_DEPLOY_ROLE_ARN#"${AWS_DEPLOY_ROLE_ARN%%[![:space:]]*}"}"
+          trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
+          if [ -z "${trimmed}" ]; then
+            echo "::error::Secret AWS_DEPLOY_ROLE_ARN is not configured."
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: apps/api/go.mod
+          cache-dependency-path: apps/api/go.mod
+
+      - name: Build and package Lambda binary
+        run: |
+          set -euo pipefail
+          make build-lambda
+          rm -f dist/lambda/function.zip
+          zip -j dist/lambda/function.zip dist/lambda/bootstrap
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ap-northeast-1
+          role-duration-seconds: 900
+          mask-aws-account-id: true
+
+      - name: Deploy Lambda function
+        run: |
+          set -euo pipefail
+          aws lambda update-function-code \
+            --no-cli-pager \
+            --function-name patto-dev-api \
+            --zip-file fileb://dist/lambda/function.zip \
+            --query '{FunctionName:FunctionName,LastUpdateStatus:LastUpdateStatus,CodeSha256:CodeSha256,RevisionId:RevisionId}' \
+            --output json
+          aws lambda wait function-updated-v2 \
+            --function-name patto-dev-api
+
+      - name: Smoke check API healthz
+        env:
+          VITE_API_BASE_URL: ${{ vars.VITE_API_BASE_URL }}
+        run: |
+          set -euo pipefail
+          unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN
+          base_url="${VITE_API_BASE_URL#"${VITE_API_BASE_URL%%[![:space:]]*}"}"
+          base_url="${base_url%"${base_url##*[![:space:]]}"}"
+          if [ -z "${base_url}" ]; then
+            echo "Skipping API healthz smoke check: VITE_API_BASE_URL is not configured."
+            exit 0
+          fi
+          while [[ "${base_url}" == */ ]]; do
+            base_url="${base_url%/}"
+          done
+          if [[ "${base_url}" != https://* ]]; then
+            echo "::error::VITE_API_BASE_URL must start with https://."
+            exit 1
+          fi
+          healthz_url="${base_url}/healthz"
+          response="$(curl -fsS --proto '=https' --tlsv1.2 --max-time 15 --retry 3 --retry-delay 2 -- "${healthz_url}")"
+          if ! printf '%s\n' "${response}" | jq -e 'type == "object" and .status == "ok"' >/dev/null; then
+            echo '::error::API /healthz smoke check did not return {"status":"ok"}.'
+            exit 1
+          fi
+          echo "API healthz smoke check passed."
+
+  deploy-web:
+    name: Deploy Web
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 9.12.1
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: apps/web/pnpm-lock.yaml
+
+      - name: Install dependencies
+        run: pnpm --dir apps/web install --frozen-lockfile
+
+      - name: Build and verify web guards
+        env:
+          VITE_WS_URL: ${{ vars.VITE_WS_URL }}
+          VITE_API_BASE_URL: ${{ vars.VITE_API_BASE_URL }}
+        run: |
+          set -euo pipefail
+          pnpm --dir apps/web run build
+          pnpm --dir apps/web run verify:guards
+
+      - name: Deploy to Cloudflare Pages
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID_VAR: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_ACCOUNT_ID_SECRET: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          trim() {
+            local v="$1"
+            v="${v#"${v%%[![:space:]]*}"}"
+            v="${v%"${v##*[![:space:]]}"}"
+            printf '%s' "${v}"
+          }
+          api_token="$(trim "${CLOUDFLARE_API_TOKEN}")"
+          account_id="$(trim "${CLOUDFLARE_ACCOUNT_ID_VAR}")"
+          if [ -z "${account_id}" ]; then
+            account_id="$(trim "${CLOUDFLARE_ACCOUNT_ID_SECRET}")"
+          fi
+          if [ -z "${api_token}" ] || [ -z "${account_id}" ]; then
+            echo "Skipping Cloudflare Pages deploy: CLOUDFLARE_API_TOKEN or CLOUDFLARE_ACCOUNT_ID is not configured."
+            exit 0
+          fi
+          echo "::add-mask::${account_id}"
+          export CLOUDFLARE_API_TOKEN="${api_token}"
+          export CLOUDFLARE_ACCOUNT_ID="${account_id}"
+          npx --yes wrangler@4.177.0 pages deploy apps/web/dist --project-name patto-dev-web --branch main
