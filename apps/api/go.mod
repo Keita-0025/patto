@@ -8,12 +8,15 @@ require (
 	github.com/aws/aws-sdk-go-v2/config v1.34.3
 	github.com/aws/aws-sdk-go-v2/service/apigatewaymanagementapi v1.43.3
 	github.com/aws/aws-sdk-go-v2/service/dynamodb v1.76.3
+	github.com/aws/aws-sdk-go-v2/service/lambda v1.122.2
+	github.com/aws/aws-sdk-go-v2/service/sns v1.50.3
 	github.com/aws/aws-sdk-go-v2/service/ssm v1.86.3
 	github.com/aws/smithy-go v1.33.0
 	github.com/gorilla/websocket v1.5.3
 )
 
 require (
+	github.com/aws/aws-sdk-go-v2/aws/protocol/eventstream v1.8.2 // indirect
 	github.com/aws/aws-sdk-go-v2/credentials v1.22.3 // indirect
 	github.com/aws/aws-sdk-go-v2/feature/ec2/imds v1.20.17 // indirect
 	github.com/aws/aws-sdk-go-v2/internal/configsources v1.5.20 // indirect
