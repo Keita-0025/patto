@@ -50,6 +50,56 @@ body {
 	display: none;
 }
 
+.patto-turnstile-host {
+	position: fixed;
+	inset: 0;
+	display: flex;
+	align-items: flex-end;
+	justify-content: center;
+	padding: 12px;
+	pointer-events: none;
+	z-index: 40;
+}
+
+.patto-turnstile-host-interactive {
+	align-items: center;
+	background: rgba(15, 23, 42, 0.45);
+	pointer-events: auto;
+}
+
+.patto-turnstile-card {
+	display: flex;
+	flex-direction: column;
+	align-items: center;
+	gap: 12px;
+	max-width: min(380px, 100%);
+}
+
+.patto-turnstile-host-interactive .patto-turnstile-card {
+	background: var(--surface);
+	border: 1px solid var(--border);
+	border-radius: var(--radius-lg);
+	box-shadow: var(--shadow-card);
+	padding: 16px 12px;
+	overflow-x: auto;
+}
+
+.patto-turnstile-title {
+	margin: 0;
+	font-size: 0.95rem;
+	font-weight: 700;
+	color: var(--ink);
+	text-align: center;
+}
+
+.patto-turnstile-widget {
+	pointer-events: none;
+}
+
+.patto-turnstile-host-interactive .patto-turnstile-widget {
+	pointer-events: auto;
+}
+
 .patto-shell {
 	min-height: 100dvh;
 	width: 100%;

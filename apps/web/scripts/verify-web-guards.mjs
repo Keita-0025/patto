@@ -454,19 +454,18 @@ function validateCspHeaders(headersRaw) {
 
 	const exactDirectives = {
 		"default-src": ["'none'"],
-		"script-src": ["'self'"],
+		"script-src": ["'self'", "https://challenges.cloudflare.com"],
+		"frame-src": ["https://challenges.cloudflare.com"],
 		"style-src": ["'self'"],
 		"img-src": ["'self'"],
+		"connect-src": ["'self'", "wss:"],
 		"font-src": ["'self'"],
 		"base-uri": ["'none'"],
 		"form-action": ["'none'"],
 		"frame-ancestors": ["'none'"],
 		"object-src": ["'none'"],
 	};
-	const allowedDirectives = new Set([
-		...Object.keys(exactDirectives),
-		"connect-src",
-	]);
+	const allowedDirectives = new Set(Object.keys(exactDirectives));
 
 	for (const name of directives.keys()) {
 		if (!allowedDirectives.has(name)) {
@@ -544,16 +543,83 @@ function verifyDistArtifacts() {
 		fail(cspErr);
 	}
 
-	const weakenedOverride = headersRaw.replace(
-		"object-src 'none'",
-		"object-src 'none'; script-src-elem https://external.example",
-	);
-	if (!validateCspHeaders(weakenedOverride)) {
-		fail("CSP self-test failed: script-src-elem override was not rejected");
+	const weakenedCspCases = [
+		{
+			label: "script-src-elem override",
+			raw: headersRaw.replace(
+				"object-src 'none'",
+				"object-src 'none'; script-src-elem https://external.example",
+			),
+		},
+		{
+			label: "extra script-src origin",
+			raw: headersRaw.replace(
+				"script-src 'self' https://challenges.cloudflare.com",
+				"script-src 'self' https://challenges.cloudflare.com https://evil.example",
+			),
+		},
+		{
+			label: "extra frame-src origin",
+			raw: headersRaw.replace(
+				"frame-src https://challenges.cloudflare.com",
+				"frame-src https://challenges.cloudflare.com https://evil.example",
+			),
+		},
+		{
+			label: "wildcard frame-src",
+			raw: headersRaw.replace(
+				"frame-src https://challenges.cloudflare.com",
+				"frame-src https:",
+			),
+		},
+		{
+			label: "unsafe-inline style-src",
+			raw: headersRaw.replace(
+				"style-src 'self'",
+				"style-src 'self' 'unsafe-inline'",
+			),
+		},
+		{
+			label: "uppercase UNSAFE-INLINE style-src",
+			raw: headersRaw.replace(
+				"style-src 'self'",
+				"style-src 'self' 'UNSAFE-INLINE'",
+			),
+		},
+		{
+			label: "child-src override",
+			raw: headersRaw.replace(
+				"object-src 'none'",
+				"object-src 'none'; child-src https://challenges.cloudflare.com",
+			),
+		},
+		{
+			label: "weakened connect-src with http origin",
+			raw: headersRaw.replace(
+				"connect-src 'self' wss:",
+				"connect-src 'self' wss: http://evil.example",
+			),
+		},
+		{
+			label: "weakened connect-src with plaintext ws",
+			raw: headersRaw.replace(
+				"connect-src 'self' wss:",
+				"connect-src 'self' ws:",
+			),
+		},
+		{
+			label: "missing connect-src directive",
+			raw: headersRaw.replace("connect-src 'self' wss:; ", ""),
+		},
+	];
+	for (const tc of weakenedCspCases) {
+		if (!validateCspHeaders(tc.raw)) {
+			fail(`CSP self-test failed: ${tc.label} was not rejected`);
+		}
 	}
 
 	console.log(
-		`[verify-web-guards] OK: dist/ secret & strict CSP scan clean (${distFiles.length} files, ${jsFiles.length} JS bundles)`,
+		`[verify-web-guards] OK: dist/ secret & strict CSP scan clean (${distFiles.length} files, ${jsFiles.length} JS bundles, ${weakenedCspCases.length}/${weakenedCspCases.length} CSP self-tests rejected)`,
 	);
 }
 

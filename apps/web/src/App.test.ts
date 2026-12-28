@@ -4,6 +4,7 @@ import {
 	dispatchChatSend,
 	dispatchMatchJoinWithTurnstile,
 	resolveAppTurnstileBoundary,
+	shouldCreateBrowserTurnstileAdapter,
 } from "./App";
 import {
 	isNearBottom,
@@ -11,6 +12,11 @@ import {
 } from "./components/ChatScreen";
 import { appReducer, initialAppState } from "./domain/appState";
 import type { ClientEvent } from "./domain/protocol";
+import {
+	createCloudflareTurnstileAdapter,
+	type TurnstileApi,
+	type TurnstileRenderParams,
+} from "./lib/cloudflareTurnstileAdapter";
 import { createTurnstileBoundary } from "./lib/turnstileBoundary";
 
 describe("App Turnstile boundary initialization and match.join dispatch", () => {
@@ -189,6 +195,198 @@ describe("App Turnstile boundary initialization and match.join dispatch", () => 
 			expect(errors).toHaveLength(1);
 			expect(errors[0]).toContain("ボット対策の確認が完了できませんでした");
 		}
+	});
+
+	it("creates the browser Turnstile adapter only when siteId is configured and no custom adapter or boundary is injected", () => {
+		expect(shouldCreateBrowserTurnstileAdapter({ siteId: undefined })).toBe(
+			false,
+		);
+		expect(shouldCreateBrowserTurnstileAdapter({ siteId: "   " })).toBe(false);
+		expect(
+			shouldCreateBrowserTurnstileAdapter({ siteId: "0x4AAAAAAA-live-site" }),
+		).toBe(true);
+		expect(
+			shouldCreateBrowserTurnstileAdapter({
+				siteId: "0x4AAAAAAA-live-site",
+				turnstileAdapter: {
+					async getToken() {
+						return "injected";
+					},
+				},
+			}),
+		).toBe(false);
+		expect(
+			shouldCreateBrowserTurnstileAdapter({
+				siteId: "0x4AAAAAAA-live-site",
+				turnstileBoundary: createTurnstileBoundary({ siteId: "" }),
+			}),
+		).toBe(false);
+	});
+
+	it("acquires fresh single-use tokens across retries and next-partner joins using Cloudflare Turnstile adapter", async () => {
+		let renderParams: TurnstileRenderParams | null = null;
+		let attempt = 0;
+		let widgetSeq = 0;
+		const resetCalls: Array<string | undefined> = [];
+		const removeCalls: string[] = [];
+		const fakeApi: TurnstileApi = {
+			render(_container, params) {
+				renderParams = params;
+				widgetSeq += 1;
+				return `widget-live-${widgetSeq}`;
+			},
+			execute() {
+				attempt += 1;
+				if (attempt === 1) {
+					renderParams?.["error-callback"]?.("110200");
+					return;
+				}
+				renderParams?.callback?.(`single-use-token-${attempt}`);
+			},
+			reset(widgetId) {
+				resetCalls.push(widgetId);
+			},
+			remove(widgetId) {
+				removeCalls.push(widgetId);
+			},
+		};
+
+		const container = { tagName: "DIV" };
+		const adapter = createCloudflareTurnstileAdapter({
+			getContainer: () => container,
+			loadApi: async () => fakeApi,
+		});
+		const turnstile = resolveAppTurnstileBoundary({
+			siteId: "0x4AAAAAAA-live-site",
+			turnstileAdapter: adapter,
+		});
+
+		const sent: ClientEvent[] = [];
+		const errors: string[] = [];
+
+		await dispatchMatchJoinWithTurnstile(
+			"エレン",
+			{
+				turnstile,
+				isConnected: () => true,
+				beginRoomTransition: () => {},
+				sendEvent: (event) => sent.push(event),
+				onVerificationFailed: (msg) => errors.push(msg),
+			},
+			new AbortController().signal,
+			() => true,
+		);
+		expect(sent).toHaveLength(0);
+		expect(errors).toHaveLength(1);
+		expect(removeCalls).toEqual(["widget-live-1"]);
+
+		await dispatchMatchJoinWithTurnstile(
+			"エレン",
+			{
+				turnstile,
+				isConnected: () => true,
+				beginRoomTransition: () => {},
+				sendEvent: (event) => sent.push(event),
+				onVerificationFailed: (msg) => errors.push(msg),
+			},
+			new AbortController().signal,
+			() => true,
+		);
+		await dispatchMatchJoinWithTurnstile(
+			"エレン",
+			{
+				turnstile,
+				isConnected: () => true,
+				beginRoomTransition: () => {},
+				sendEvent: (event) => sent.push(event),
+				onVerificationFailed: (msg) => errors.push(msg),
+			},
+			new AbortController().signal,
+			() => true,
+		);
+
+		expect(sent).toEqual([
+			{
+				type: "match.join",
+				payload: {
+					nickname: "エレン",
+					turnstileToken: "single-use-token-2",
+				},
+			},
+			{
+				type: "match.join",
+				payload: {
+					nickname: "エレン",
+					turnstileToken: "single-use-token-3",
+				},
+			},
+		]);
+		expect(resetCalls).toEqual(["widget-live-2", "widget-live-2"]);
+		adapter.dispose();
+	});
+
+	it("does not send match.join when WS disconnects or join is cancelled before token resolution", async () => {
+		let connected = true;
+		let resetCount = 0;
+		const deferred: { resolve: ((token: string | null) => void) | null } = {
+			resolve: null,
+		};
+		const turnstile = resolveAppTurnstileBoundary({
+			siteId: "0x4AAAAAAA-live-site",
+			turnstileAdapter: {
+				getToken(_siteId, signal) {
+					return new Promise<string | null>((resolve) => {
+						deferred.resolve = resolve;
+						signal?.addEventListener("abort", () => resolve(null), {
+							once: true,
+						});
+					});
+				},
+				reset() {
+					resetCount += 1;
+				},
+			},
+		});
+
+		const sent: ClientEvent[] = [];
+		const errors: string[] = [];
+		const disconnectedJoin = dispatchMatchJoinWithTurnstile(
+			"フランク",
+			{
+				turnstile,
+				isConnected: () => connected,
+				beginRoomTransition: () => {},
+				sendEvent: (event) => sent.push(event),
+				onVerificationFailed: (msg) => errors.push(msg),
+			},
+			new AbortController().signal,
+			() => true,
+		);
+		connected = false;
+		deferred.resolve?.("late-token-after-disconnect");
+		await disconnectedJoin;
+		expect(sent).toHaveLength(0);
+		expect(errors).toHaveLength(0);
+		expect(resetCount).toBe(1);
+
+		connected = true;
+		const abortController = new AbortController();
+		const cancelledJoin = dispatchMatchJoinWithTurnstile(
+			"フランク",
+			{
+				turnstile,
+				isConnected: () => connected,
+				beginRoomTransition: () => {},
+				sendEvent: (event) => sent.push(event),
+				onVerificationFailed: (msg) => errors.push(msg),
+			},
+			abortController.signal,
+			() => true,
+		);
+		abortController.abort();
+		await cancelledJoin;
+		expect(sent).toHaveLength(0);
+		expect(errors).toHaveLength(0);
 	});
 });
 
