@@ -87,9 +87,9 @@ func setupMatchedRoomAndCall(t *testing.T, srv *httptest.Server, acceptCall bool
 	bob.expectEvent(eventCallReady, nil)
 
 	if markActive {
-		alice.send(eventWebRTCOffer, sdpPayload{RoomID: roomID, SDP: "v=0\r\ns=offer\r\n"})
+		alice.send(eventWebRTCOffer, sdpPayload{RoomID: roomID, SDP: "v=0\r\ns=offer\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n"})
 		bob.expectEvent(eventWebRTCOffer, nil)
-		bob.send(eventWebRTCAnswer, sdpPayload{RoomID: roomID, SDP: "v=0\r\ns=answer\r\n"})
+		bob.send(eventWebRTCAnswer, sdpPayload{RoomID: roomID, SDP: "v=0\r\ns=answer\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n"})
 		alice.expectEvent(eventWebRTCAnswer, nil)
 	}
 
@@ -180,9 +180,9 @@ func TestTurnCredentialsEndpointSuccessInConnectingAndActiveStates(t *testing.T)
 		t.Fatalf("unexpected credentials payload: %+v", creds)
 	}
 
-	alice.send(eventWebRTCOffer, sdpPayload{RoomID: roomID, SDP: "v=0\r\ns=offer\r\n"})
+	alice.send(eventWebRTCOffer, sdpPayload{RoomID: roomID, SDP: "v=0\r\ns=offer\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n"})
 	bob.expectEvent(eventWebRTCOffer, nil)
-	bob.send(eventWebRTCAnswer, sdpPayload{RoomID: roomID, SDP: "v=0\r\ns=answer\r\n"})
+	bob.send(eventWebRTCAnswer, sdpPayload{RoomID: roomID, SDP: "v=0\r\ns=answer\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n"})
 	alice.expectEvent(eventWebRTCAnswer, nil)
 
 	bobPayload, err := json.Marshal(turnCredentialsRequest{RoomID: roomID, UserID: bob.userID})
