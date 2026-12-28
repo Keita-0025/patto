@@ -1179,16 +1179,46 @@ func TestWebSocketChatCallSignalingLeaveBlockAndReport(t *testing.T) {
 		}
 
 		h.notifier.reset()
-		badSDP := "v=0\r\na=" + srflxCandidate + "\r\n"
+		badSDP := "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=" + srflxCandidate + "\r\n"
 		h.wsDefault(connA, eventWebRTCOffer, sdpPayload{RoomID: roomID, SDP: badSDP})
-		h.wsDefault(connB, eventWebRTCOffer, sdpPayload{RoomID: roomID, SDP: "v=0\r\ns=patto\r\n"})
-		h.wsDefault(connA, eventWebRTCAnswer, sdpPayload{RoomID: roomID, SDP: "v=0\r\ns=patto\r\n"})
-		if len(h.notifier.eventsFor(connB)) != 1 || h.notifier.eventsFor(connB)[0].EventType != eventError {
-			t.Fatalf("expected role violation error for callee offer, got %+v", h.notifier.eventsFor(connB))
+		h.wsDefault(connA, eventWebRTCOffer, sdpPayload{RoomID: roomID, SDP: "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\n"})
+		h.wsDefault(connB, eventWebRTCAnswer, sdpPayload{RoomID: roomID, SDP: "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\n"})
+		h.wsDefault(connB, eventWebRTCOffer, sdpPayload{RoomID: roomID, SDP: "v=0\r\ns=patto\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n"})
+		h.wsDefault(connA, eventWebRTCAnswer, sdpPayload{RoomID: roomID, SDP: "v=0\r\ns=patto\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n"})
+		connBErrs := h.notifier.eventsFor(connB)
+		if len(connBErrs) != 2 || connBErrs[0].EventType != eventError || connBErrs[1].EventType != eventError {
+			t.Fatalf("expected video answer and role violation errors for connB, got %+v", connBErrs)
+		}
+		var videoAnswerErr, calleeRoleErr errorPayload
+		if err := json.Unmarshal(connBErrs[0].Payload, &videoAnswerErr); err != nil {
+			t.Fatalf("unmarshal video answer error: %v", err)
+		}
+		if err := json.Unmarshal(connBErrs[1].Payload, &calleeRoleErr); err != nil {
+			t.Fatalf("unmarshal callee role error: %v", err)
+		}
+		if videoAnswerErr.Code != "invalid_sdp" || calleeRoleErr.Code != "invalid_call_state" {
+			t.Fatalf("unexpected connB error codes: videoAnswer=%+v role=%+v", videoAnswerErr, calleeRoleErr)
+		}
+		connAErrs := h.notifier.eventsFor(connA)
+		if len(connAErrs) != 3 {
+			t.Fatalf("expected 3 errors for connA (srflx, video, caller-answer), got %+v", connAErrs)
+		}
+		var srflxErr, videoErr, callerRoleErr errorPayload
+		if err := json.Unmarshal(connAErrs[0].Payload, &srflxErr); err != nil {
+			t.Fatalf("unmarshal srflx error: %v", err)
+		}
+		if err := json.Unmarshal(connAErrs[1].Payload, &videoErr); err != nil {
+			t.Fatalf("unmarshal video error: %v", err)
+		}
+		if err := json.Unmarshal(connAErrs[2].Payload, &callerRoleErr); err != nil {
+			t.Fatalf("unmarshal caller role error: %v", err)
+		}
+		if srflxErr.Code != "invalid_ice_candidate" || videoErr.Code != "invalid_sdp" || callerRoleErr.Code != "invalid_call_state" {
+			t.Fatalf("unexpected connA error codes: srflx=%+v video=%+v caller=%+v", srflxErr, videoErr, callerRoleErr)
 		}
 
 		h.notifier.reset()
-		validSDP := "v=0\r\ns=patto\r\na=" + validRelayCandidate + "\r\n"
+		validSDP := "v=0\r\ns=patto\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=" + validRelayCandidate + "\r\n"
 		h.wsDefault(connA, eventWebRTCOffer, sdpPayload{RoomID: roomID, SDP: validSDP})
 		h.wsDefault(connB, eventWebRTCAnswer, sdpPayload{RoomID: roomID, SDP: validSDP})
 		sdpMid := "0"

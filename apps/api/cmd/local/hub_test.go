@@ -253,17 +253,19 @@ func TestTwoClientFullFlowChatCallSignalingAndLeave(t *testing.T) {
 		t.Fatalf("unexpected call.ready: alice=%+v bob=%+v", aliceReady, bobReady)
 	}
 
-	alice.send(eventWebRTCOffer, sdpPayload{RoomID: roomID, SDP: "v=0\r\ns=offer\r\n"})
+	offerSDP := "v=0\r\ns=offer\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n"
+	alice.send(eventWebRTCOffer, sdpPayload{RoomID: roomID, SDP: offerSDP})
 	var receivedOffer sdpPayload
 	bob.expectEvent(eventWebRTCOffer, &receivedOffer)
-	if receivedOffer.SDP != "v=0\r\ns=offer\r\n" {
+	if receivedOffer.SDP != offerSDP {
 		t.Fatalf("unexpected offer: %+v", receivedOffer)
 	}
 
-	bob.send(eventWebRTCAnswer, sdpPayload{RoomID: roomID, SDP: "v=0\r\ns=answer\r\n"})
+	answerSDP := "v=0\r\ns=answer\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\n"
+	bob.send(eventWebRTCAnswer, sdpPayload{RoomID: roomID, SDP: answerSDP})
 	var receivedAnswer sdpPayload
 	alice.expectEvent(eventWebRTCAnswer, &receivedAnswer)
-	if receivedAnswer.SDP != "v=0\r\ns=answer\r\n" {
+	if receivedAnswer.SDP != answerSDP {
 		t.Fatalf("unexpected answer: %+v", receivedAnswer)
 	}
 
@@ -484,12 +486,32 @@ func TestSDPNonRelayRejectionAndCallRejectAndMatchCancel(t *testing.T) {
 
 	alice.send(eventWebRTCOffer, sdpPayload{
 		RoomID: roomID,
-		SDP:    "v=0\r\na=candidate:1 1 udp 2122260223 203.0.113.10 54321 typ host generation 0\r\n",
+		SDP:    "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=candidate:1 1 udp 2122260223 203.0.113.10 54321 typ host generation 0\r\n",
 	})
 	var sdpErr errorPayload
 	alice.expectEvent(eventError, &sdpErr)
 	if sdpErr.Code != "invalid_ice_candidate" {
 		t.Fatalf("expected embedded non-relay candidate rejection, got %+v", sdpErr)
+	}
+
+	alice.send(eventWebRTCOffer, sdpPayload{
+		RoomID: roomID,
+		SDP:    "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\n",
+	})
+	var nonAudioErr errorPayload
+	alice.expectEvent(eventError, &nonAudioErr)
+	if nonAudioErr.Code != "invalid_sdp" {
+		t.Fatalf("expected non-audio offer SDP rejection, got %+v", nonAudioErr)
+	}
+
+	bob.send(eventWebRTCAnswer, sdpPayload{
+		RoomID: roomID,
+		SDP:    "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\n",
+	})
+	var nonAudioAnswerErr errorPayload
+	bob.expectEvent(eventError, &nonAudioAnswerErr)
+	if nonAudioAnswerErr.Code != "invalid_sdp" {
+		t.Fatalf("expected non-audio answer SDP rejection, got %+v", nonAudioAnswerErr)
 	}
 
 	alice.send(eventUserReport, userReportPayload{RoomID: roomID, Reason: "スパム"})

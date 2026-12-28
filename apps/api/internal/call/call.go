@@ -6,6 +6,8 @@ import (
 	"net/netip"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 var (
@@ -18,10 +20,11 @@ var (
 )
 
 const (
-	maxFoundationLen = 32
-	maxComponentID   = 256
-	maxPriority      = 2147483647
-	MaxSDPLength     = 65536
+	maxFoundationLen   = 32
+	maxComponentID     = 256
+	maxPriority        = 2147483647
+	MaxSDPLength       = 65536
+	maxAudioMediaLines = 4
 )
 
 type State string
@@ -225,23 +228,173 @@ func (s Session) CanRelaySignaling() bool {
 	return !s.Provisioning && (s.State == StateConnecting || s.State == StateActive)
 }
 
+func isNonNegativeDecimal(s string) bool {
+	if s == "0" {
+		return true
+	}
+	return isPositiveDecimal(s)
+}
+
+func isValidSDPPortSpec(s string) bool {
+	portStr, numPortsStr, hasSlash := strings.Cut(s, "/")
+	if !isNonNegativeDecimal(portStr) {
+		return false
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 0 || port > 65535 {
+		return false
+	}
+	if !hasSlash {
+		return true
+	}
+	if port == 0 || !isPositiveDecimal(numPortsStr) {
+		return false
+	}
+	numPorts, err := strconv.Atoi(numPortsStr)
+	return err == nil && numPorts >= 1 && numPorts <= 65536-port
+}
+
+func isValidAudioSDPProto(s string) bool {
+	switch s {
+	case "UDP/TLS/RTP/SAVPF",
+		"UDP/TLS/RTP/SAVP",
+		"TCP/DTLS/RTP/SAVPF",
+		"TCP/DTLS/RTP/SAVP",
+		"RTP/SAVPF",
+		"RTP/SAVP":
+		return true
+	default:
+		return false
+	}
+}
+
+func isValidRTPPayloadType(s string) bool {
+	if !isNonNegativeDecimal(s) {
+		return false
+	}
+	pt, err := strconv.Atoi(s)
+	return err == nil && pt >= 0 && pt <= 127
+}
+
+func hasASCIIFoldPrefix(s string, lowerPrefix string) bool {
+	if len(s) < len(lowerPrefix) {
+		return false
+	}
+	for i := 0; i < len(lowerPrefix); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != lowerPrefix[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func isSDPLineBreakRune(r rune) bool {
+	return r == '\r' || r == '\u0085' || r == '\u2028' || r == '\u2029'
+}
+
+func hasForbiddenSDPRune(line string) bool {
+	for _, r := range line {
+		if unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
+			return true
+		}
+	}
+	return false
+}
+
+func validateEmbeddedCandidates(rawLine string) error {
+	if !strings.ContainsAny(rawLine, "\r\u0085\u2028\u2029") {
+		trimmed := strings.TrimSpace(rawLine)
+		if !hasASCIIFoldPrefix(trimmed, "a=candidate:") {
+			return nil
+		}
+		return ValidateRelayCandidate("candidate:" + trimmed[len("a=candidate:"):])
+	}
+	for _, seg := range strings.FieldsFunc(rawLine, isSDPLineBreakRune) {
+		trimmed := strings.TrimSpace(seg)
+		if !hasASCIIFoldPrefix(trimmed, "a=candidate:") {
+			continue
+		}
+		if err := ValidateRelayCandidate("candidate:" + trimmed[len("a=candidate:"):]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// validateAudioMediaLine enforces RFC 8866 m=audio <port>[/<num>] <srtp-proto> <rtp-pt>... syntax
+// so non-audio, SCTP, unencrypted RTP, or malformed m= lines cannot slip into an audio-only session.
+func validateAudioMediaLine(line string) bool {
+	rest, ok := strings.CutPrefix(line, "m=")
+	if !ok {
+		return false
+	}
+	fields := strings.Split(rest, " ")
+	if len(fields) < 4 || fields[0] != "audio" {
+		return false
+	}
+	if !isValidSDPPortSpec(fields[1]) || !isValidAudioSDPProto(fields[2]) {
+		return false
+	}
+	seenFmt := make(map[string]bool, len(fields)-3)
+	for _, format := range fields[3:] {
+		if !isValidRTPPayloadType(format) || seenFmt[format] {
+			return false
+		}
+		seenFmt[format] = true
+	}
+	return true
+}
+
+// ValidateSDP enforces audio-only media sections and relay-only ICE candidates.
+// Candidate errors are returned ahead of structural SDP errors to preserve signaling error codes.
 func ValidateSDP(kind string, sdp string) error {
 	if kind != "offer" && kind != "answer" {
 		return ErrInvalidSDP
 	}
-	if strings.TrimSpace(sdp) == "" || len(sdp) > MaxSDPLength || strings.ContainsRune(sdp, 0) {
+	if strings.TrimSpace(sdp) == "" || len(sdp) > MaxSDPLength || strings.ContainsRune(sdp, 0) || !utf8.ValidString(sdp) {
 		return ErrInvalidSDP
 	}
+
 	normalized := strings.ReplaceAll(sdp, "\r\n", "\n")
+	audioMediaCount := 0
+	invalidSDP := false
+
 	for _, rawLine := range strings.Split(normalized, "\n") {
-		line := strings.TrimSpace(rawLine)
-		if !strings.HasPrefix(strings.ToLower(line), "a=candidate:") {
+		if rawLine == "" {
 			continue
 		}
-		candidate := "candidate:" + line[len("a=candidate:"):]
-		if err := ValidateRelayCandidate(candidate); err != nil {
-			return err
+		if hasForbiddenSDPRune(rawLine) || len(rawLine) < 2 || rawLine[0] < 'a' || rawLine[0] > 'z' || rawLine[1] != '=' {
+			if err := validateEmbeddedCandidates(rawLine); err != nil {
+				return err
+			}
+			invalidSDP = true
+			continue
 		}
+		if hasASCIIFoldPrefix(rawLine, "a=candidate:") {
+			candidate := "candidate:" + rawLine[len("a=candidate:"):]
+			if err := ValidateRelayCandidate(candidate); err != nil {
+				return err
+			}
+			if !strings.HasPrefix(rawLine, "a=candidate:") {
+				invalidSDP = true
+			}
+			continue
+		}
+		if rawLine[0] == 'm' {
+			if !validateAudioMediaLine(rawLine) {
+				invalidSDP = true
+				continue
+			}
+			audioMediaCount++
+		}
+	}
+
+	if invalidSDP || audioMediaCount == 0 || audioMediaCount > maxAudioMediaLines {
+		return ErrInvalidSDP
 	}
 	return nil
 }
