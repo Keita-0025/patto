@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useMemo, useReducer, useRef } from "react";
+import {
+	useCallback,
+	useEffect,
+	useMemo,
+	useReducer,
+	useRef,
+	useState,
+} from "react";
 import { ChatScreen } from "./components/ChatScreen";
 import { TopScreen } from "./components/TopScreen";
 import { WaitingScreen } from "./components/WaitingScreen";
@@ -26,12 +33,17 @@ import {
 	createCallSessionController,
 } from "./lib/callSessionController";
 import {
+	type CloudflareTurnstileAdapter,
+	createCloudflareTurnstileAdapter,
+} from "./lib/cloudflareTurnstileAdapter";
+import {
 	createTurnCredentialsClient,
 	resolveTurnCredentialsMode,
 } from "./lib/turnCredentialsClient";
 import {
 	buildMatchJoinPayload,
 	createTurnstileBoundary,
+	normalizeTurnstileSiteId,
 	type TurnstileBoundary,
 	type TurnstileWidgetAdapter,
 } from "./lib/turnstileBoundary";
@@ -48,6 +60,16 @@ export interface AppProps {
 
 export interface ResolveAppTurnstileBoundaryOptions extends AppProps {
 	siteId?: string;
+}
+
+export function shouldCreateBrowserTurnstileAdapter(
+	options: ResolveAppTurnstileBoundaryOptions,
+): boolean {
+	return (
+		!options.turnstileBoundary &&
+		!options.turnstileAdapter &&
+		normalizeTurnstileSiteId(options.siteId) !== null
+	);
 }
 
 export function resolveAppTurnstileBoundary(
@@ -97,10 +119,12 @@ export function dispatchMatchJoinWithTurnstile(
 				if (result.reason === "aborted") {
 					return;
 				}
+				deps.turnstile.reset();
 				deps.onVerificationFailed(TURNSTILE_ERROR_MESSAGE);
 				return;
 			}
 			if (!deps.isConnected()) {
+				deps.turnstile.reset();
 				return;
 			}
 			deps.beginRoomTransition();
@@ -146,6 +170,7 @@ export function App({
 	turnstileBoundary: injectedTurnstileBoundary,
 }: AppProps = {}) {
 	const [state, dispatch] = useReducer(appReducer, initialAppState);
+	const [turnstileInteractive, setTurnstileInteractive] = useState(false);
 
 	const wsRef = useRef<WsClient | null>(null);
 	const remoteAudioRef = useRef<HTMLAudioElement | null>(null);
@@ -154,6 +179,10 @@ export function App({
 	const joinAbortRef = useRef<AbortController | null>(null);
 	const joinEpochRef = useRef(0);
 	const reconnectActionRef = useRef<(() => void) | null>(null);
+	const turnstileContainerRef = useRef<HTMLDivElement | null>(null);
+	const browserTurnstileAdapterRef = useRef<CloudflareTurnstileAdapter | null>(
+		null,
+	);
 
 	const sendEvent = useCallback((event: ClientEvent): boolean => {
 		const ws = wsRef.current;
@@ -170,14 +199,61 @@ export function App({
 		joinAbortRef.current = null;
 	}, []);
 
+	const useBrowserTurnstile = shouldCreateBrowserTurnstileAdapter({
+		siteId: import.meta.env.VITE_TURNSTILE_SITE_ID,
+		turnstileAdapter,
+		turnstileBoundary: injectedTurnstileBoundary,
+	});
+
+	useEffect(() => {
+		if (!useBrowserTurnstile) {
+			browserTurnstileAdapterRef.current = null;
+			setTurnstileInteractive(false);
+			return;
+		}
+		const adapter = createCloudflareTurnstileAdapter({
+			getContainer: () => turnstileContainerRef.current,
+			onInteractiveChange: setTurnstileInteractive,
+		});
+		browserTurnstileAdapterRef.current = adapter;
+		return () => {
+			if (browserTurnstileAdapterRef.current === adapter) {
+				browserTurnstileAdapterRef.current = null;
+			}
+			adapter.dispose();
+			setTurnstileInteractive(false);
+		};
+	}, [useBrowserTurnstile]);
+
+	const delegatedBrowserTurnstileAdapter = useMemo<
+		TurnstileWidgetAdapter | undefined
+	>(
+		() =>
+			useBrowserTurnstile
+				? {
+						getToken: (siteId, signal) =>
+							browserTurnstileAdapterRef.current?.getToken(siteId, signal) ??
+							Promise.resolve(null),
+						reset: () => {
+							browserTurnstileAdapterRef.current?.reset?.();
+						},
+					}
+				: undefined,
+		[useBrowserTurnstile],
+	);
+
 	const turnstileBoundary = useMemo(
 		() =>
 			resolveAppTurnstileBoundary({
 				siteId: import.meta.env.VITE_TURNSTILE_SITE_ID,
-				turnstileAdapter,
+				turnstileAdapter: turnstileAdapter ?? delegatedBrowserTurnstileAdapter,
 				turnstileBoundary: injectedTurnstileBoundary,
 			}),
-		[turnstileAdapter, injectedTurnstileBoundary],
+		[
+			turnstileAdapter,
+			delegatedBrowserTurnstileAdapter,
+			injectedTurnstileBoundary,
+		],
 	);
 
 	const prevTurnstileRef = useRef(turnstileBoundary);
@@ -187,6 +263,22 @@ export function App({
 			cancelPendingJoin();
 		}
 	}, [turnstileBoundary, cancelPendingJoin]);
+
+	useEffect(() => {
+		if (!turnstileInteractive) {
+			return;
+		}
+		const handleKeyDown = (event: KeyboardEvent) => {
+			if (event.key === "Escape") {
+				cancelPendingJoin();
+				setTurnstileInteractive(false);
+			}
+		};
+		window.addEventListener("keydown", handleKeyDown);
+		return () => {
+			window.removeEventListener("keydown", handleKeyDown);
+		};
+	}, [turnstileInteractive, cancelPendingJoin]);
 
 	if (remoteAudioSessionRef.current === null) {
 		remoteAudioSessionRef.current = createRemoteAudioSession({
@@ -506,6 +598,11 @@ export function App({
 		});
 	};
 
+	const handleCancelTurnstile = () => {
+		cancelPendingJoin();
+		setTurnstileInteractive(false);
+	};
+
 	return (
 		<>
 			<audio
@@ -516,6 +613,40 @@ export function App({
 			>
 				<track kind="captions" />
 			</audio>
+
+			{useBrowserTurnstile && (
+				<div
+					className={
+						turnstileInteractive
+							? "patto-turnstile-host patto-turnstile-host-interactive"
+							: "patto-turnstile-host"
+					}
+				>
+					<section
+						className="patto-turnstile-card"
+						aria-label={turnstileInteractive ? "ボット対策の確認" : undefined}
+					>
+						{turnstileInteractive && (
+							<p className="patto-turnstile-title">
+								ボット対策の確認を完了してください
+							</p>
+						)}
+						<div
+							ref={turnstileContainerRef}
+							className="patto-turnstile-widget"
+						/>
+						{turnstileInteractive && (
+							<button
+								type="button"
+								className="patto-btn patto-btn-secondary patto-btn-sm"
+								onClick={handleCancelTurnstile}
+							>
+								キャンセル
+							</button>
+						)}
+					</section>
+				</div>
+			)}
 
 			{state.screen === "top" && (
 				<TopScreen
