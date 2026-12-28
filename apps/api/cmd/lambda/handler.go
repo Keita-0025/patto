@@ -1464,6 +1464,7 @@ func (h *Handler) sendDomainError(ctx context.Context, notifier EventNotifier, c
 	case errors.Is(err, safety.ErrReportReasonTooLong):
 		h.sendError(ctx, notifier, connectionID, "report_reason_too_long", "通報理由は300文字以内で入力してください")
 	default:
+		h.logger.Error("ws handler internal error", "error", err)
 		h.sendError(ctx, notifier, connectionID, "internal_error", "処理に失敗しました")
 	}
 }

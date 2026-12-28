@@ -346,7 +346,8 @@ func (s *ddbLambdaStore) SaveCallSession(ctx context.Context, roomID string, exp
 	}
 
 	exprNames := map[string]string{
-		"#state": "state",
+		"#state":        "state",
+		"#provisioning": "provisioning",
 	}
 	exprValues := map[string]types.AttributeValue{
 		":expCallId": &types.AttributeValueMemberN{Value: strconv.FormatUint(expected.CallID, 10)},
@@ -354,10 +355,10 @@ func (s *ddbLambdaStore) SaveCallSession(ctx context.Context, roomID string, exp
 		":expProv":   &types.AttributeValueMemberBOOL{Value: expected.Provisioning},
 	}
 
-	condExpr := "attribute_exists(PK) AND attribute_exists(SK) AND callId = :expCallId AND #state = :expState AND provisioning = :expProv"
+	condExpr := "attribute_exists(PK) AND attribute_exists(SK) AND callId = :expCallId AND #state = :expState AND #provisioning = :expProv"
 	if expected.CallID == 0 && expState == call.StateIdle && !expected.Provisioning {
 		// Allow overwriting expired CALL items awaiting asynchronous DynamoDB TTL deletion.
-		condExpr = "(attribute_not_exists(PK) AND attribute_not_exists(SK)) OR (callId = :expCallId AND #state = :expState AND provisioning = :expProv) OR (attribute_exists(#ttl) AND #ttl <= :now)"
+		condExpr = "(attribute_not_exists(PK) AND attribute_not_exists(SK)) OR (callId = :expCallId AND #state = :expState AND #provisioning = :expProv) OR (attribute_exists(#ttl) AND #ttl <= :now)"
 		exprNames["#ttl"] = ddb.AttrTTL
 		exprValues[":now"] = &types.AttributeValueMemberN{Value: strconv.FormatInt(now.Unix(), 10)}
 	}
